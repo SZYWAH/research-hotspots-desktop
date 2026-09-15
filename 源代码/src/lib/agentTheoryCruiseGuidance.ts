@@ -114,6 +114,7 @@ export function executeAgentTheoryCruiseGuidance(
   const envelope = createAgentTheoryVisibilityEnvelope(
     input.width,
     input.height,
+    { paperCount: catalog.totalPaperCount, hotspotCount: catalog.hotspotPositions.length / 3 },
   );
   const belowTarget = (
     currentHorizon.minimum.paperCount < envelope.paperTarget
@@ -224,6 +225,7 @@ function evaluateHorizon(
   const envelope = createAgentTheoryVisibilityEnvelope(
     input.width,
     input.height,
+    { paperCount: catalog.totalPaperCount, hotspotCount: catalog.hotspotPositions.length / 3 },
   );
   const offsets = [0, 1.5, 3, 4.5, 6];
   let checkpoint = cloneAgentTheoryCruiseCheckpoint(input.checkpoint);

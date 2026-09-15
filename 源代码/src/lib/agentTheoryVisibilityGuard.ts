@@ -39,19 +39,31 @@ const clamp = (value: number, minimum: number, maximum: number) => (
 export function createAgentTheoryVisibilityEnvelope(
   width: number,
   height: number,
+  population?: { paperCount: number; hotspotCount: number },
 ): AgentTheoryVisibilityEnvelopeV1 {
   const referenceArea = 1_440 * 900;
   const viewportArea = Math.max(1, width) * Math.max(1, height);
   const areaScale = clamp(viewportArea / referenceArea, 0.7, 1.2);
+  // Sparse libraries cannot meet dense-library absolute counts. Require a
+  // visible fraction of the actual catalog while preserving the dense caps.
+  // A zero/invalid population never makes an empty frame pass.
+  const paperCount = population && Number.isFinite(population.paperCount)
+    ? Math.max(0, Math.floor(population.paperCount)) : Infinity;
+  const hotspotCount = population && Number.isFinite(population.hotspotCount)
+    ? Math.max(0, Math.floor(population.hotspotCount)) : Infinity;
+  const paperHardFloor = Math.min(Math.round(1_200 * areaScale), Math.max(1, Math.ceil(paperCount * 0.1)));
+  const paperTarget = Math.min(Math.round(1_500 * areaScale), Math.max(1, Math.ceil(paperCount * 0.15)));
+  const hotspotHardFloor = Math.min(12, Math.max(1, Math.ceil(hotspotCount * 0.25)));
+  const hotspotTarget = Math.min(16, Math.max(1, Math.ceil(hotspotCount * 0.5)));
   return {
     version: AGENT_THEORY_VISIBILITY_GUARD_VERSION,
-    paperHardFloor: Math.round(1_200 * areaScale),
-    paperTarget: Math.round(1_500 * areaScale),
-    paperTargetMaximum: Math.round(2_500 * areaScale),
-    hotspotHardFloor: 12,
-    hotspotTarget: 16,
-    hotspotCellHardFloor: 5,
-    hotspotCellTarget: 6,
+    paperHardFloor,
+    paperTarget,
+    paperTargetMaximum: Math.min(Math.round(2_500 * areaScale), Math.max(1, paperCount)),
+    hotspotHardFloor,
+    hotspotTarget,
+    hotspotCellHardFloor: Math.min(5, hotspotHardFloor),
+    hotspotCellTarget: Math.min(6, hotspotTarget),
     predictionHorizonSeconds: 6,
   };
 }

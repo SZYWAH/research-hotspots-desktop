@@ -1,5 +1,57 @@
 # 科研 Agent 当前状态
 
+## 2026-09-15 阶段 7 本地收口
+
+- 已实现：统一 `sidera-semantic-modeling-preview-v1`，手动管线复用 PipelineJob ID，Agent 重建复用 Agent operation ID；稳定槽位、确定性可视抽样、真实热点/归属/布局/lineage 增量、提交终态及最近 8 个作用域恢复均落地。
+- 自动证据：协议单测 5/5、语义布局 7/7、管线状态 15 项、48 篇 SQLite 全流程、真实工作线程暂停/继续/取消/失败回滚、真实事件丢失恢复、前端构建/TypeScript 和文档审计均通过；取消与失败保留旧活动快照。
+- 用户观察：512 篇、8 热点、512 归属、520 布局、8 lineage 正常提交；提交后独立星图正常；小库 Agent 理论背景恢复正常。
+- 延期边界：当前测试库已有有效快照，程序不允许无变化重复建模。按用户决定不修改 revision、不清缓存、不破坏快照，原生运行中暂停/继续/取消、离开返回和 WebView 重载记为 `DEFERRED / UNVERIFIED`；25K/100K 吞吐仍 `UNVERIFIED`。
+- 严格结论：`STAGE 7 FUNCTIONAL + SMALL-SCALE ACCEPTANCE COMPLETE / AUTOMATED TECHNICAL PASS / USER-OBSERVED SMALL-LIBRARY PASS / NATIVE IN-FLIGHT CONTROL+RECOVERY DEFERRED / 25K+100K UNVERIFIED`。这不是全部退出门通过，也不表示零缺陷。
+- 交付边界：本次只定向创建阶段 7 本地提交；不推送、不打包、不纳入 `target/`、Blender 实验、HTML、DSH 目录或阶段 8 代码。下一开发包为阶段 8-R1。
+
+证据：[阶段 7 真实建模预览协议](./evidence/sidera-stage7-modeling-preview-2026-09-11.json)与[自动控制及恢复](./evidence/sidera-stage7-control-recovery-2026-09-13.json)。
+
+## 2026-09-14 开发版增量更新与启动
+
+采用单任务、仅本包关闭调试符号的临时 Cargo 参数完成增量编译（约 63 秒，15 条已有 dead_code 警告），未更改持久配置或构建安装包。更新后的开发 EXE 已启动，PID 53332、窗口标题 `Sidera`、窗口句柄非零且 `Responding=true`；Vite PID 32064，`127.0.0.1:5174` 返回 HTTP 200。这是 `DEVELOPMENT LAUNCH PASS_BOUNDED`，不代表暂停/恢复/取消或原生重载验收通过。启动后可用内存约 2341 MiB，后续仅做小库短验收，不并行构建或压力测试。
+
+本次 EXE SHA-256：`b83fa18654d2e3ebe7698dae5d5bab2af56765848722b798f74d550431dbd1f8`；命令为 `cargo build --offline --manifest-path src-tauri/Cargo.toml --bin research-hotspots-desktop --no-default-features --features desktop-dialog -j 1 --config 'profile.dev.package.research-hotspots-desktop.debug=0'`。启动日志保留在 `target/dev-launch-20260914-1957/`，安装版与其他进程未改动。
+
+## 2026-09-13 阶段 7 第一补验步骤：自动控制与恢复 PASS
+
+- 48 篇隔离小库真实工作线程：缓存批次后暂停，350 ms 观察中预览计数及活动数据保持不变；继续后提交并核对数据库计数 `PASS`；暂停中取消 `PASS`；SQLite 触发器使真实提交事务失败并保留旧活动数据 `PASS`。取消和失败均无虚假 commit，任务控制记录正常释放。
+- 前端使用上述真实事件回放：全序列一致、热点批次丢失、终态丢失、同序列全量快照补齐、页面重建时加载暂停快照、拒绝旧 generation/operation/revision 查询均 `PASS`。这是 reducer 与后端无窗口证据，不替代 Tauri IPC、原生页面导航或 WebView 重载。
+- 本轮窄修：全缓存路径在进入投影前遵守暂停；后端全量快照同序列时也可修复遗漏实体；前端先订阅后查询、发现序列缺口后查询、非终态每 2 秒恢复查询并在卸载时清理。
+- 局部 Rust dev-tools 审计编译通过（15 条已有 dead_code 警告），TypeScript、预览专项、独立星图刷新 8 项、小库理论背景计算回归通过。仅使用隔离 fixture 写入，没有改动用户论文库或安装目录。
+- 用户此前已明确反馈理论背景“恢复正常了”，因此独立星图与小库理论背景都记为 `USER-OBSERVED PASS`。原生运行中计数、暂停/继续/取消、离开返回及 WebView 重载仍 `UNVERIFIED`；25K/100K 吞吐仍 `UNVERIFIED`，阶段 7 尚未整体完成。
+
+当前仅完成第一步自动补验，工作树保留供检查；没有新安装包、提交或推送。下方日期段落保留原始失败与当时结论，以本段为最新状态。
+
+证据：[阶段 7 自动控制与恢复](./evidence/sidera-stage7-control-recovery-2026-09-13.json)。
+
+## 2026-09-12 阶段 7 原生验收：提交通过，星图刷新修复待复测
+
+- 后续确认：用户报告独立星图正常，刷新修复记为 `USER-OBSERVED PASS`。Agent 理论背景截图仍报外围可见下限错误，定位为 512 篇/8 热点小库无法满足最低 840 篇/12 热点的大库绝对门槛。
+- 理论背景小库修复：可见论文硬下限为密集库原值与真实论文数 10% 上取整的较小者，目标使用 15%；热点硬下限/目标以 25%/50% 约束，格子阈值同时约束，所有下限至少为 1。首帧、LOD、巡航、返回及 worker 共用实际场景数量。512/8 对应硬下限 52 篇、2 热点、2 格；25K/160 原阈值不变，空帧仍拒绝。当前活动快照 `project-default:v20:1789195346306` 的 3 个起点、6 秒预测均可找到安全构图（最低论文 192/165/237，热点及格子 3/3/4）。这属于无渲染计算证据，修复后原生理论背景仍 `UNVERIFIED`。
+
+- 用户观察：512 篇建模在约 1.5 秒完成，预览为 `已提交`，sequence 14、输入修订 1、缓存 512、新推理 0、热点 8、归属 512、布局 520、lineage 8。
+- 只读核验临时库：活动快照 `project-default:v20:1789194885715` 为 `ready`，快照与库修订均为 1，实际热点 8、membership 512，与截图一致。原生提交记为 `PASS_BOUNDED`；计数递增、暂停/恢复/取消、运行中离开返回和 WebView 重载仍为 `UNVERIFIED`。
+- 已确认缺陷：建模完成清空星图缓存后，常驻 `GalaxyView` 的 effect 只监听库/项目 key，返回仍显示缺少快照。已修复为监听页面激活及 snapshot ID，并为异步读加失效 token，防止旧读结果覆盖新快照或清除新请求。8 项定向异步检查 `PASS`；用户原生复测 `UNVERIFIED`。
+- 开发启动使用一次性 `cargo rustc --bin research-hotspots-desktop --no-default-features --features desktop-dialog -j 2 -- -C debuginfo=0` 完成链接后，单独启动 Vite 和开发 EXE。没有变更持久构建配置。本次修复只涉及前端，可通过现有 Vite 热更新复测。
+
+证据：[阶段 7 真实建模预览协议](./evidence/sidera-stage7-modeling-preview-2026-09-11.json)。
+
+## 2026-09-11 阶段 7 真实建模预览协议（验证收口中）
+
+- 已实现统一事件 `sidera-semantic-modeling-preview-v1`，手动流水线复用 PipelineJob ID，Agent V20 重建复用 Agent operation ID；事件包含匿名数据库身份、项目、输入修订、generation、sequence、批次、临时态、算法/布局版本和真实计数。
+- 已实现稳定 ID 槽位、普通论文最多 4096 个的确定性抽样、热点与代表论文保留、每批最多 256 个实体，以及前端 150 ms 状态合并。Reducer 会拒绝重复、乱序、旧 operation、旧 generation、修订漂移、换库污染和终态后的迟到事件。
+- 后端快照是页面返回/WebView 重载恢复的权威；完整应用重启不恢复进程内任务，遗留前端运行记录改为“已中断”。预览缓存按数据库/项目隔离，只保留最近 8 个作用域，无数据库迁移。
+- 准备阶段不切换活动 V20；手动与 Agent 路径都只在既有原子事务成功后报告 `commit / temporary=false`。修订漂移、取消、后端失败和提交失败保留旧活动快照；事件发送失败不会使建模失败。
+- 自动门：协议单测 5/5、语义布局 7/7、管线状态审计 15 项、前端生产构建、`cargo check -j 2`、48 篇临时 SQLite 全流程及文档审计均为 `PASS`。专项确认提交前无活动 V20，提交后 48 篇、4 热点、48 归属、52 布局一致；第二轮真实 lineage=4；修订漂移、取消、后端失败、暂停/恢复和最近 8 作用域上限均通过。
+- 当前结论：`IMPLEMENTED / AUTOMATED TECHNICAL PASS / DEVELOPMENT NATIVE UNVERIFIED / 25K+100K THROUGHPUT UNVERIFIED`。下一步只启动开发版完成原生验收；没有构建安装包、提交或推送。
+
+证据：[阶段 7 真实建模预览协议](./evidence/sidera-stage7-modeling-preview-2026-09-11.json)。
+
 ## 2026-09-09 beta.4 安装版验收已收口
 
 已实现论文库背景代次：首次加载只建立身份基线；实际切库必须在设置保存和 `refreshAll()` 成功后才清除 `sideraStaticBackground`、复位缺源标记并递增 Agent 挂载 epoch。React key 同时包含规范化数据库目录、项目和 epoch，回调闭包携带 epoch，旧库迟到回调不能污染新实例。Windows 路径的大小写、斜杠和尾部分隔符会规范化，因此同目录重复保存不会误重挂载。新库缺源仍进入明确静态兼容背景，用户的沉浸/理论偏好保持不变。
@@ -34,7 +86,7 @@
 
 证据：[本轮分门记录](./evidence/sidera-beta3-exit-delivery-2026-09-07.json)。
 
-更新时间：2026-09-09
+更新时间：2026-09-15
 
 当前分支：`codex/sidera-m2-rag`
 

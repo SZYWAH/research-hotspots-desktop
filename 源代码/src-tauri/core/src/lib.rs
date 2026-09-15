@@ -18,6 +18,7 @@ pub mod institution_browser;
 pub mod institution_connection;
 pub mod institution_probe;
 pub mod institution_search;
+pub mod modeling_preview;
 pub mod pi_protocol;
 pub mod research_search;
 pub mod semantic_layout;

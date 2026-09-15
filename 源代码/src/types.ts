@@ -160,7 +160,7 @@ export type PipelineJob = {
   executionSessionId?: string;
   stage: PipelineStage;
   title: string;
-  status: "planned" | "queued" | "running" | "done" | "failed";
+  status: "planned" | "queued" | "running" | "done" | "failed" | "interrupted";
   detail: string;
   progress: number;
   createdAt: string;

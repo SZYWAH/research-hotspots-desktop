@@ -48,7 +48,7 @@ use rusqlite::{params, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::State;
+use tauri::{Manager, State};
 
 use super::agent_model_gateway::{
     endpoint_for_profile, AgentModelGateway, AgentModelProfile, AgentModelProtocol,
@@ -58,8 +58,10 @@ use super::agent_model_gateway::{
 #[cfg(not(test))]
 use super::LibraryMutationRegistry;
 use super::{
+    cluster_task_key, commit_semantic_modeling_preview, finish_semantic_modeling_preview,
     get_app_credential_status, normalized_database_key, now_millis, open_library_database,
-    read_app_credential, set_app_credential,
+    read_app_credential, semantic_modeling_database_identity, set_app_credential,
+    SemanticModelingRegistry,
 };
 
 #[cfg(test)]
@@ -2089,8 +2091,48 @@ fn execute_extended_tool_sync(
                 })
                 .map_err(ToolExecutionFailure::policy)?;
             let lease_release = LibraryLeaseRelease::new(path, lease.clone());
-            let prepared = super::prepare_library_cluster(&connection, &run.project_id)
-                .map_err(ToolExecutionFailure::policy)?;
+            let modeling_permit = if let Some(app_handle) = app.as_ref() {
+                let registry = app_handle.state::<SemanticModelingRegistry>();
+                Some(
+                    registry
+                        .try_start(
+                            cluster_task_key(path, &run.project_id),
+                            semantic_modeling_database_identity(path),
+                            run.project_id.clone(),
+                            Some(operation.id.clone()),
+                        )
+                        .map_err(ToolExecutionFailure::policy)?,
+                )
+            } else {
+                None
+            };
+            let prepared = super::prepare_library_cluster_with_control(
+                &connection,
+                &run.project_id,
+                super::semantic_embedding::SemanticEmbeddingDevice::Cpu,
+                modeling_permit.as_ref().map(|permit| &permit.task),
+                app.as_ref(),
+            );
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    if let Some(permit) = modeling_permit.as_ref() {
+                        finish_semantic_modeling_preview(
+                            &permit.task,
+                            app.as_ref(),
+                            Err(error.as_str()),
+                        );
+                    }
+                    return Err(ToolExecutionFailure::policy(error));
+                }
+            };
+            if let Some(permit) = modeling_permit.as_ref() {
+                if let Ok(mut progress) = permit.task.progress.lock() {
+                    progress.stage = "committing".into();
+                    progress.cancellable = false;
+                    super::emit_semantic_modeling_progress(app.as_ref(), &progress);
+                }
+            }
             Ok(ToolExecutionSuccess {
                 output: Value::Null,
                 artifact: None,
@@ -2099,6 +2141,7 @@ fn execute_extended_tool_sync(
                 deferred_commit: Some(DeferredToolCommit::RebuildV20 {
                     operation_id: operation.id,
                     prepared,
+                    modeling_permit,
                 }),
                 library_lease_release: Some(lease_release),
                 cleanup_after_commit: None,
@@ -2315,6 +2358,14 @@ struct ToolExecutionSuccess {
     cleanup_after_commit: Option<(PathBuf, PathBuf)>,
 }
 
+impl ToolExecutionSuccess {
+    fn modeling_preview_task(&self) -> Option<&super::SemanticModelingTask> {
+        self.deferred_commit
+            .as_ref()
+            .and_then(DeferredToolCommit::modeling_preview_task)
+    }
+}
+
 enum DeferredToolCommit {
     Import {
         project_id: String,
@@ -2331,6 +2382,7 @@ enum DeferredToolCommit {
     RebuildV20 {
         operation_id: String,
         prepared: super::PreparedLibraryCluster,
+        modeling_permit: Option<super::SemanticModelingPermit>,
     },
     Export {
         operation_id: String,
@@ -2338,6 +2390,18 @@ enum DeferredToolCommit {
         content: Value,
         snapshot_id: Option<String>,
     },
+}
+
+impl DeferredToolCommit {
+    fn modeling_preview_task(&self) -> Option<&super::SemanticModelingTask> {
+        match self {
+            Self::RebuildV20 {
+                modeling_permit: Some(permit),
+                ..
+            } => Some(&permit.task),
+            _ => None,
+        }
+    }
 }
 
 fn assert_library_operation_lease(
@@ -2417,6 +2481,7 @@ fn apply_deferred_tool_commit(
         DeferredToolCommit::RebuildV20 {
             operation_id,
             prepared,
+            modeling_permit: _modeling_permit,
         } => {
             let result = super::commit_prepared_library_cluster(transaction, &prepared)?;
             let revision = current_library_revision(transaction, &prepared.snapshot.project_id)?;
@@ -4150,6 +4215,15 @@ async fn execute_run_loop(
         let repository = AgentRepository::new(&connection)?;
         if let Some(current) = repository.get_run(&run.id)? {
             if current.status == AgentRunStatus::Cancelling {
+                if let Ok(success) = execution.as_ref() {
+                    if let Some(task) = success.modeling_preview_task() {
+                        finish_semantic_modeling_preview(
+                            task,
+                            app,
+                            Err("SEMANTIC_MODELING_CANCELLED"),
+                        );
+                    }
+                }
                 repository.transition_run_fenced(
                     fence,
                     AgentRunStatus::Cancelling,
@@ -4160,6 +4234,15 @@ async fn execute_run_loop(
                 return repository.snapshot(&run.id);
             }
             if current.status == AgentRunStatus::Paused {
+                if let Ok(success) = execution.as_ref() {
+                    if let Some(task) = success.modeling_preview_task() {
+                        finish_semantic_modeling_preview(
+                            task,
+                            app,
+                            Err("AGENT_MODELING_INTERRUPTED_BY_PAUSE"),
+                        );
+                    }
+                }
                 let _ = repository.release_lease_fenced(fence, timestamp_ms());
                 return repository.snapshot(&run.id);
             }
@@ -4185,13 +4268,14 @@ async fn execute_run_loop(
                 } = success;
                 let now = timestamp_ms();
                 if let Some(deferred) = deferred_commit {
+                    let modeling_preview_task = deferred.modeling_preview_task().cloned();
                     if let Some(release) = library_lease_release.as_mut() {
                         release.stop_heartbeat()?;
                     }
                     let lease = library_lease_release
                         .as_ref()
                         .and_then(|release| release.lease.as_ref());
-                    repository.commit_tool_success_generated(
+                    let commit_result = repository.commit_tool_success_generated(
                         fence,
                         version,
                         &step.step_id,
@@ -4217,7 +4301,30 @@ async fn execute_run_loop(
                             registry.validate_output(&definition.name, &result)?;
                             Ok((result, artifact))
                         },
-                    )?;
+                    );
+                    match commit_result {
+                        Ok(result) => {
+                            if let Some(task) = modeling_preview_task.as_ref() {
+                                if let Some(snapshot_id) =
+                                    result.get("snapshotId").and_then(Value::as_str)
+                                {
+                                    commit_semantic_modeling_preview(task, app, snapshot_id);
+                                } else {
+                                    finish_semantic_modeling_preview(
+                                        task,
+                                        app,
+                                        Err("SEMANTIC_MODELING_COMMIT_RESULT_INVALID"),
+                                    );
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(task) = modeling_preview_task.as_ref() {
+                                finish_semantic_modeling_preview(task, app, Err(error.as_str()));
+                            }
+                            return Err(error);
+                        }
+                    }
                 } else {
                     registry.validate_output(&definition.name, &output)?;
                     repository.commit_tool_success(

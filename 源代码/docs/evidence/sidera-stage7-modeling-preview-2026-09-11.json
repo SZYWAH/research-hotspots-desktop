@@ -1,0 +1,252 @@
+{
+  "schemaVersion": 1,
+  "recordedAt": "2026-09-11",
+  "scope": "Stage 7 real semantic-modeling preview protocol and lightweight pipeline status UI",
+  "status": {
+    "implementation": "IMPLEMENTED",
+    "staticProtocolAudit": "PASS",
+    "rustProtocolUnitTests": "PASS_5_OF_5",
+    "semanticLayoutUnitTests": "PASS_7_OF_7",
+    "pipelineStateAudit": "PASS_15_CASES",
+    "smallSqliteAudit": "PASS",
+    "frontendProductionBuild": "PASS",
+    "cargoCheckJ2": "PASS_WITH_15_PRE_EXISTING_DEAD_CODE_WARNINGS",
+    "automatedTechnical": "PASS",
+    "developmentNativeAcceptance": "PARTIAL_COMMIT_GALAXY_REFRESH_AND_THEORY_SMALL_LIBRARY_USER_OBSERVED_PASS_NATIVE_IN_FLIGHT_CONTROLS_DEFERRED_UNVERIFIED",
+    "automatedControlRecoveryFollowUp": "sidera-stage7-control-recovery-2026-09-13.json",
+    "throughput25k": "UNVERIFIED",
+    "throughput100k": "UNVERIFIED"
+  },
+  "implementationBoundary": {
+    "branch": "codex/sidera-m2-rag",
+    "baselineHead": "f494304df53782d87783f06c056b15a2f0c5b1b4",
+    "workingTreePolicy": "Stage 7 scoped local checkpoint authorized on 2026-09-15; no push.",
+    "excluded": [
+      "Stage 8 galaxy-birth visualization",
+      "Canvas, WebGL or Blender scene work",
+      "installer or package build",
+      "25K or 100K throughput execution",
+      "consolidated repair of the previously listed experience issues"
+    ]
+  },
+  "closeout20260915": {
+    "status": "FUNCTIONAL_AND_SMALL_SCALE_ACCEPTANCE_COMPLETE_WITH_DEFERRED_GATES",
+    "userDecision": "Do not mutate revision, clear caches or damage the valid test snapshot merely to make native controls clickable.",
+    "nativePauseResumeCancel": "DEFERRED_UNVERIFIED",
+    "nativeInFlightReturnAndWebviewReload": "DEFERRED_UNVERIFIED",
+    "throughput25K": "UNVERIFIED",
+    "throughput100K": "UNVERIFIED",
+    "nextPackage": "Stage 8-R1 data adapter and single-particle ownership",
+    "commitPolicy": "LOCAL_STAGE7_SCOPED_COMMIT_ONLY_NO_PUSH"
+  },
+  "protocol": {
+    "protocolVersion": "sidera-modeling-preview-v1",
+    "eventName": "sidera-semantic-modeling-preview-v1",
+    "eventKinds": [
+      "start",
+      "paper-batch",
+      "proto-hotspot-batch",
+      "assignment-delta",
+      "layout-delta",
+      "lineage-delta",
+      "commit",
+      "cancelled",
+      "failed"
+    ],
+    "manualOperationIdentity": "PipelineJob ID",
+    "agentOperationIdentity": "Agent operation ID",
+    "databaseIdentity": "SHA-256 of normalized database path; raw path is not emitted",
+    "scope": "database identity plus project ID",
+    "processCacheScopeLimit": 8,
+    "persistentPreviewMigration": false,
+    "ordinaryPaperSampleLimit": 4096,
+    "hotspotsRetained": "all",
+    "representativePapersRetained": "all",
+    "entityBatchLimit": 256,
+    "frontendCoalescingMs": 150
+  },
+  "truthAndAtomicity": {
+    "activeV20WrittenDuringPreview": false,
+    "commitEventAfterAtomicTransactionOnly": true,
+    "commitTemporary": false,
+    "cancelledOrFailedTemporary": true,
+    "inputRevisionGuard": "SEMANTIC_MODELING_INPUT_DRIFT",
+    "oldActiveSnapshotPreservedOnFailure": true,
+    "eventEmissionFailureFailsModeling": false,
+    "backendSnapshotIsRecoveryAuthority": true
+  },
+  "frontend": {
+    "surface": "Lightweight status card inside the existing modeling pipeline step",
+    "shows": [
+      "operation",
+      "stage",
+      "input revision",
+      "paper total and processed count",
+      "cache hits",
+      "new inference count",
+      "proto hotspots",
+      "assignments",
+      "layouts",
+      "lineage",
+      "event sequence",
+      "recovery state"
+    ],
+    "reducerRejects": [
+      "duplicate event",
+      "out-of-order event",
+      "old operation",
+      "old generation",
+      "input revision mismatch",
+      "database switch pollution",
+      "late event after terminal state"
+    ],
+    "navigationCancelsTask": false,
+    "webviewReloadRecovery": "query backend snapshot, then continue events",
+    "fullApplicationRestartRecovery": "mark persisted running job interrupted; user must rerun"
+  },
+  "automatedEvidence": {
+    "staticReducerAudit": {
+      "command": "node --experimental-strip-types scripts/semantic_modeling_preview_audit.mjs",
+      "result": "PASS",
+      "cases": [
+        "start",
+        "duplicate",
+        "old-run",
+        "old-revision",
+        "old-generation",
+        "database-switch",
+        "pause-resume",
+        "event-gap-recovery",
+        "cancelled",
+        "failed",
+        "commit",
+        "terminal-late-event",
+        "recovery-selection"
+      ]
+    },
+    "rustProtocolTests": {
+      "command": "cargo test --manifest-path src-tauri/Cargo.toml -p research-hotspots-core modeling_preview -j 2 -- --nocapture",
+      "result": "PASS",
+      "passed": 5,
+      "failed": 0
+    },
+    "semanticLayoutTests": {
+      "command": "cargo test --manifest-path src-tauri/Cargo.toml -p research-hotspots-core semantic_layout -j 2 -- --nocapture",
+      "result": "PASS",
+      "passed": 7,
+      "failed": 0,
+      "staticAudit": "PASS"
+    },
+    "pipelineStateAudit": {
+      "command": "node --experimental-strip-types scripts/analysis_progress_audit.mjs",
+      "result": "PASS",
+      "cases": 15
+    },
+    "smallSqliteAudit": {
+      "command": "pnpm audit:semantic-modeling-preview",
+      "result": "PASS",
+      "paperCount": 48,
+      "hotspotCount": 4,
+      "assignmentCount": 48,
+      "layoutCount": 52,
+      "firstRunLineageCount": 0,
+      "secondRunLineageCount": 4,
+      "precommitActiveSnapshot": null,
+      "revisionDrift": "SEMANTIC_MODELING_INPUT_DRIFT",
+      "cancelledStatus": "cancelled",
+      "failedStatus": "failed",
+      "pauseResumeStatus": [
+        "paused",
+        "running"
+      ],
+      "retainedScopeCount": 8
+    },
+    "frontendBuild": {
+      "command": "pnpm build",
+      "result": "PASS",
+      "transformedModules": 1931,
+      "note": "One existing Vite dynamic/static event import advisory; no type or build failure."
+    },
+    "cargoCheck": {
+      "command": "cargo check --manifest-path src-tauri/Cargo.toml -j 2",
+      "result": "PASS",
+      "warningCount": 15,
+      "warningClass": "pre-existing institution protocol dead_code"
+    },
+    "cargoMetadata": "PASS",
+    "rustFormatting": "PASS",
+    "projectDocumentationAuditBeforeStage7Update": "PASS",
+    "gitDiffCheck": "PASS_WITH_LINE_ENDING_WARNINGS_ONLY"
+  },
+  "resourceSafety": {
+    "requiredAvailablePhysicalMemoryMiB": 4096,
+    "latestObservedAvailablePhysicalMemoryMiB": 5895,
+    "heavyGateStatus": "SAFETY_LINE_MET_BEFORE_SEQUENTIAL_GATES",
+    "cargoOrRustcProcessObserved": false,
+    "unknownProcessesTerminated": false
+  },
+  "nativeAcceptance": {
+    "developmentBuildStarted": true,
+    "realCountsIncrease": "UNVERIFIED",
+    "leaveAndReturnRecovery": "UNVERIFIED",
+    "webviewReloadRecovery": "UNVERIFIED",
+    "pauseResume": "UNVERIFIED",
+    "cancel": "UNVERIFIED",
+    "successfulCommit": "USER_OBSERVED_PASS_BOUNDED_AND_SQLITE_VERIFIED",
+    "observedAt": "2026-09-12",
+    "fixture": "src-tauri/target/stage7-native-preview-control-fixture-20260912/library/research-hotspots-v7.sqlite",
+    "userScreenshot": "codex-clipboard-764ecd0a-744e-45bb-a91d-d55b5d53b0d7.png",
+    "observedFinalState": {
+      "status": "committed",
+      "sequence": 14,
+      "inputLibraryRevision": 1,
+      "paperTotal": 512,
+      "paperProcessed": 512,
+      "cached": 512,
+      "inferred": 0,
+      "hotspots": 8,
+      "assignments": 512,
+      "layouts": 520,
+      "lineage": 8,
+      "durationSecondsDisplayed": 1.5,
+      "activeSnapshotId": "project-default:v20:1789194885715"
+    },
+    "sqliteReadOnlyVerification": {
+      "status": "ready",
+      "snapshotRevision": 1,
+      "currentLibraryRevision": 1,
+      "actualHotspotRows": 8,
+      "actualMembershipRows": 512
+    },
+    "controlTestBoundary": "User could not pause before the cache-hit run completed; no native control or in-flight recovery pass inferred.",
+    "galaxyRefresh": {
+      "initialUserObservation": "FAIL",
+      "screenshot": "codex-clipboard-388bcbae-ff64-44f2-bba9-f0ed2ccfadd0.png",
+      "cause": "The retained GalaxyView only loaded on scope-key change; refreshAll invalidated its cache after commit without triggering another load.",
+      "fix": "Read on activation and snapshot ID change; invalidate request tokens and fence late responses and request cleanup.",
+      "targetedAudit": "PASS_8_CHECKS",
+      "auditCommand": "node scripts/galaxy_snapshot_refresh_audit.mjs",
+      "nativeRetest": "USER_OBSERVED_PASS",
+      "nativeRetestUserReport": "星图正常了，但是agent理论背景仍然不正常"
+    },
+    "theorySmallLibrary": {
+      "observedAt": "2026-09-12",
+      "initialObservation": "FAIL",
+      "screenshot": "codex-clipboard-e87c865b-69da-4ae2-9bc8-84119ff62f48.png",
+      "cause": "Dense-library visible floors required 840-1440 papers and 12 hotspots, exceeding the entire 512-paper, 8-hotspot fixture.",
+      "fix": "Cap visibility floors and targets by actual scene population; use the same population in main-thread gates and worker guidance; retain nonzero floors and existing dense-library thresholds.",
+      "fixtureSnapshotAtAudit": "project-default:v20:1789195346306",
+      "newHardFloors": { "papers": 52, "hotspots": 2, "occupiedHotspotCells": 2 },
+      "auditCommand": "node --experimental-strip-types scripts/agent_theory_small_library_audit.mjs",
+      "headlessPrediction": "PASS_THREE_STARTS_SIX_SECOND_HORIZON",
+      "predictedMinimumPapers": [192, 165, 237],
+      "predictedMinimumHotspots": [3, 3, 4],
+      "predictedMinimumCells": [3, 3, 4],
+      "denseThresholdCompatibility": "PASS",
+      "emptyFrameRejection": "PASS",
+      "nativeRetest": "USER_OBSERVED_PASS",
+      "nativeRetestUserReport": "恢复正常了，当前这是完成了哪一步？",
+      "followUpRecordedAt": "2026-09-13"
+    }
+  }
+}

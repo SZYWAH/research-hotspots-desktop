@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "recordedAt": "2026-09-13",
+  "scope": "Stage 7 first supplementary step: headless real-worker control and frontend snapshot recovery",
+  "baselineHead": "f494304df53782d87783f06c056b15a2f0c5b1b4",
+  "workingTree": "Uncommitted Stage 7 changes preserved; not Exact-HEAD acceptance",
+  "status": "AUTOMATED_CONTROL_RECOVERY_PASS",
+  "fixture": {
+    "papers": 48,
+    "embeddingMode": "CPU with deterministic fixture cache; no live model inference or downloads",
+    "rawTrace": "target/stage7-control-recovery-1789307202759/backend.json",
+    "rawTraceSha256": "fe6483a8009542b3b4cddcbfa47d5ed5f6f40c4dba58c9f52228c1391a221cbc",
+    "report": "target/stage7-control-recovery-1789307202759/report.json",
+    "userDatabaseModified": false
+  },
+  "backendCases": [
+    {
+      "action": "resume",
+      "status": "PASS",
+      "realEventCount": 11,
+      "pauseObservedMs": 350,
+      "terminal": "committed",
+      "commitDatabaseCounts": "PASS",
+      "activeFingerprintBefore": "3408241bf996a6ed57e99e4fd3de95faf40e669edb76ee9c9f0ab3b0744ffa9c",
+      "activeFingerprintAfter": "1d88ade1fbdd50cbd6f6c5e2e08a41dd7d66e80b51ffda4887aa94b1197e08e5"
+    },
+    {
+      "action": "cancel-while-paused",
+      "status": "PASS",
+      "realEventCount": 7,
+      "pauseObservedMs": 350,
+      "terminal": "cancelled",
+      "activeFingerprintBefore": "1d88ade1fbdd50cbd6f6c5e2e08a41dd7d66e80b51ffda4887aa94b1197e08e5",
+      "activeFingerprintAfter": "1d88ade1fbdd50cbd6f6c5e2e08a41dd7d66e80b51ffda4887aa94b1197e08e5"
+    },
+    {
+      "action": "resume-then-commit-failure",
+      "status": "PASS",
+      "failureInjection": "Isolated fixture trigger aborts actual snapshot INSERT transaction",
+      "realEventCount": 11,
+      "pauseObservedMs": 350,
+      "terminal": "failed",
+      "activeFingerprintBefore": "1d88ade1fbdd50cbd6f6c5e2e08a41dd7d66e80b51ffda4887aa94b1197e08e5",
+      "activeFingerprintAfter": "1d88ade1fbdd50cbd6f6c5e2e08a41dd7d66e80b51ffda4887aa94b1197e08e5"
+    }
+  ],
+  "frontendRealTraceCases": {
+    "fullReplayMatchesBackend": "PASS_ALL_THREE_CASES",
+    "droppedHotspotBatchSameSequenceRepair": "PASS_ALL_THREE_CASES",
+    "lostTerminalQueryRecovery": "PASS_ALL_THREE_CASES",
+    "returnReloadPausedSnapshotSelection": "PASS_REDUCER_ONLY",
+    "staleGenerationOperationRevisionQueryRejection": "PASS",
+    "subscriptionGapPollingCleanupWiring": "STATIC_PASS",
+    "initialAuditCorrection": "Dropping the first paper batch did not leave missing entities because later real paper updates restored it; replaced the test with a one-shot hotspot batch and asserted actual entity loss before recovery."
+  },
+  "fixes": [
+    "Respect real pause at the cached embedding to projection boundary",
+    "Accept authoritative same-sequence snapshot to repair missing delta entities",
+    "Subscribe before initial query; recover on sequence gap and poll nonterminal state every 2 seconds for lost terminal events"
+  ],
+  "verification": {
+    "rustAuditCompile": "PASS_WITH_15_EXISTING_DEAD_CODE_WARNINGS",
+    "compileCommand": "cargo rustc --manifest-path src-tauri/Cargo.toml --features dev-tools --bin audit_semantic_modeling_preview -j 2 -- -C debuginfo=0",
+    "backendAndReducerAudit": "PASS",
+    "auditCommand": "node --experimental-strip-types scripts/semantic_modeling_control_recovery_audit.mjs",
+    "frontendProtocolAudit": "PASS",
+    "typescriptBuildCheck": "PASS",
+    "galaxySnapshotRefresh": "PASS_8_CHECKS",
+    "smallLibraryTheoryCalculation": "PASS",
+    "projectDocumentationAudit": "PASS",
+    "evidenceJsonParse": "PASS",
+    "gitDiffCheck": "PASS",
+    "freshRegistryHasNoTask": "PASS",
+    "taskControlCleanup": "PASS"
+  },
+  "acceptanceBoundaries": {
+    "theoryBackground": "USER_OBSERVED_PASS_FROM_PRIOR_REPORT",
+    "nativePauseResumeCancel": "DEFERRED_UNVERIFIED_BY_USER_DECISION_2026_09_15",
+    "nativeInFlightReturnAndWebviewReload": "DEFERRED_UNVERIFIED_BY_USER_DECISION_2026_09_15",
+    "liveAgentControlPath": "UNVERIFIED_THIS_RUN_SHARED_IMPLEMENTATION_ONLY",
+    "liveUncachedInference": "UNVERIFIED_THIS_RUN",
+    "fullProcessRestartUi": "UNVERIFIED_THIS_RUN_FRESH_REGISTRY_ONLY",
+    "throughput25K": "UNVERIFIED",
+    "throughput100K": "UNVERIFIED",
+    "wholeStage7": "FUNCTIONAL_AND_SMALL_SCALE_ACCEPTANCE_COMPLETE_WITH_DEFERRED_EXIT_GATES",
+    "installerCommitPush": "LOCAL_STAGE7_COMMIT_AUTHORIZED_PUSH_AND_INSTALLER_NOT_AUTHORIZED",
+    "deferReason": "The selected test library already has a valid snapshot and cannot be rebuilt without an artificial revision, cache clear or snapshot damage; the user chose to skip rather than manufacture a test window."
+  }
+}

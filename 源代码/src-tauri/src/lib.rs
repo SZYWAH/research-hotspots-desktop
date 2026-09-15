@@ -1,6 +1,8 @@
 mod agent_model_gateway;
 mod agent_runtime;
 pub mod semantic_embedding;
+#[cfg(feature = "dev-tools")]
+mod semantic_modeling_preview_audit;
 mod sidera_conversations;
 mod sidera_document_ocr;
 mod sidera_document_protocol;
@@ -27,7 +29,7 @@ pub fn audit_document_ocr_fixture(
     sidera_document_ocr::audit_document_ocr_fixture(model_root, image_path)
 }
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -60,6 +62,15 @@ use research_hotspots_core::institution_probe::{
     SideraInstitutionClientProbe, SideraInstitutionEndpointCheck, SideraInstitutionEndpointStatus,
     SideraInstitutionId, SideraInstitutionNavigationKind, SideraInstitutionProbeResult,
     SideraInstitutionProbeStatus, WHU_DATABASE_DIRECTORY_URL, WHU_LIBRARY_HOME_URL,
+};
+use research_hotspots_core::modeling_preview::{
+    deterministic_visual_sample, quantize_preview_coordinate, stable_paper_slot,
+    ModelingPreviewAssignment, ModelingPreviewBatchRange, ModelingPreviewCounts,
+    ModelingPreviewEventKind, ModelingPreviewHotspot, ModelingPreviewLayout,
+    ModelingPreviewLineage, ModelingPreviewPaper, ModelingPreviewReducer, ModelingPreviewVersions,
+    SemanticModelingPreviewEventV1, SemanticModelingPreviewSnapshotV1,
+    MODELING_PREVIEW_BATCH_LIMIT, MODELING_PREVIEW_EVENT_NAME, MODELING_PREVIEW_PROTOCOL_VERSION,
+    MODELING_PREVIEW_SAMPLE_LIMIT,
 };
 use research_hotspots_core::semantic_layout::{
     multiply_matrix_vector_3d, orthogonal_procrustes_3d, project_semantic_embeddings,
@@ -981,12 +992,45 @@ struct ClusterTaskPermit {
 #[derive(Clone, Default)]
 struct SemanticModelingRegistry {
     controls: Arc<Mutex<HashMap<String, SemanticModelingTask>>>,
+    previews: Arc<Mutex<SemanticModelingPreviewCache>>,
 }
 
 #[derive(Clone)]
 struct SemanticModelingTask {
     control: semantic_embedding::SemanticEmbeddingControl,
     progress: Arc<Mutex<SemanticModelingStatus>>,
+    preview: SemanticModelingPreviewContext,
+}
+
+#[derive(Clone)]
+struct SemanticModelingPreviewContext {
+    key: String,
+    operation_id: String,
+    database_identity: String,
+    project_id: String,
+    generation: u64,
+    previews: Arc<Mutex<SemanticModelingPreviewCache>>,
+    #[cfg(feature = "dev-tools")]
+    audit_observer: Option<Arc<dyn Fn(&SemanticModelingPreviewEventV1) + Send + Sync>>,
+}
+
+#[derive(Default)]
+struct SemanticModelingPreviewCache {
+    next_generation: u64,
+    entries: HashMap<String, ModelingPreviewReducer>,
+    lru: VecDeque<String>,
+}
+
+#[derive(Default)]
+struct SemanticModelingPreviewPayload {
+    batch: ModelingPreviewBatchRange,
+    papers: Vec<ModelingPreviewPaper>,
+    hotspots: Vec<ModelingPreviewHotspot>,
+    assignments: Vec<ModelingPreviewAssignment>,
+    layouts: Vec<ModelingPreviewLayout>,
+    lineage: Vec<ModelingPreviewLineage>,
+    snapshot_id: Option<String>,
+    terminal_reason: Option<String>,
 }
 
 struct SemanticModelingPermit {
@@ -2245,6 +2289,7 @@ struct LibraryClusterResult {
 struct PreparedLibraryCluster {
     snapshot: SnapshotWriteInput,
     result: LibraryClusterResult,
+    input_library_revision: i64,
 }
 
 #[derive(Serialize)]
@@ -2289,7 +2334,13 @@ struct RepresentativeCandidate {
 }
 
 impl SemanticModelingRegistry {
-    fn try_start(&self, key: String) -> Result<SemanticModelingPermit, String> {
+    fn try_start(
+        &self,
+        key: String,
+        database_identity: String,
+        project_id: String,
+        operation_id: Option<String>,
+    ) -> Result<SemanticModelingPermit, String> {
         let mut controls = self
             .controls
             .lock()
@@ -2297,10 +2348,34 @@ impl SemanticModelingRegistry {
         if controls.contains_key(&key) {
             return Err(CLUSTER_ALREADY_RUNNING.into());
         }
+        let mut previews = self
+            .previews
+            .lock()
+            .map_err(|_| "Cannot lock semantic modeling preview registry.".to_string())?;
+        previews.next_generation = previews.next_generation.saturating_add(1).max(1);
+        let generation = previews.next_generation;
+        let operation_id = operation_id
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| format!("modeling-{}-{generation}", now_millis_string()));
+        if operation_id.len() > 160 || operation_id.chars().any(char::is_control) {
+            return Err("SEMANTIC_MODELING_OPERATION_ID_INVALID".into());
+        }
         let task = SemanticModelingTask {
             control: semantic_embedding::SemanticEmbeddingControl::default(),
             progress: Arc::new(Mutex::new(SemanticModelingStatus::default())),
+            preview: SemanticModelingPreviewContext {
+                key: key.clone(),
+                operation_id,
+                database_identity,
+                project_id,
+                generation,
+                previews: Arc::clone(&self.previews),
+                #[cfg(feature = "dev-tools")]
+                audit_observer: None,
+            },
         };
+        drop(previews);
         controls.insert(key.clone(), task.clone());
         Ok(SemanticModelingPermit {
             registry: self.clone(),
@@ -2323,6 +2398,28 @@ impl SemanticModelingRegistry {
                     .map_err(|_| "Cannot lock semantic modeling status.".to_string())
             })
             .transpose()
+    }
+
+    fn preview(&self, key: &str) -> Result<Option<SemanticModelingPreviewSnapshotV1>, String> {
+        let mut previews = self
+            .previews
+            .lock()
+            .map_err(|_| "Cannot lock semantic modeling preview registry.".to_string())?;
+        let snapshot = previews
+            .entries
+            .get(key)
+            .map(ModelingPreviewReducer::snapshot);
+        if snapshot.is_some() {
+            touch_semantic_preview_key(&mut previews.lru, key);
+        }
+        Ok(snapshot)
+    }
+
+    fn task(&self, key: &str) -> Result<Option<SemanticModelingTask>, String> {
+        self.controls
+            .lock()
+            .map_err(|_| "Cannot lock semantic modeling registry.".to_string())
+            .map(|controls| controls.get(key).cloned())
     }
 
     fn control(&self, key: &str, action: &str) -> Result<SemanticModelingStatus, String> {
@@ -2359,6 +2456,237 @@ impl SemanticModelingRegistry {
             _ => return Err("SEMANTIC_MODELING_CONTROL_INVALID".into()),
         }
         Ok(progress.clone())
+    }
+}
+
+const SEMANTIC_MODELING_PREVIEW_SCOPE_LIMIT: usize = 8;
+
+fn touch_semantic_preview_key(lru: &mut VecDeque<String>, key: &str) {
+    if let Some(index) = lru.iter().position(|candidate| candidate == key) {
+        lru.remove(index);
+    }
+    lru.push_back(key.to_string());
+}
+
+fn evict_semantic_preview_entries(cache: &mut SemanticModelingPreviewCache) {
+    while cache.entries.len() > SEMANTIC_MODELING_PREVIEW_SCOPE_LIMIT {
+        let Some(candidate) = cache.lru.pop_front() else {
+            break;
+        };
+        cache.entries.remove(&candidate);
+    }
+}
+
+fn semantic_modeling_preview_versions() -> ModelingPreviewVersions {
+    ModelingPreviewVersions {
+        algorithm: V20_ALGORITHM_VERSION.into(),
+        layout: SEMANTIC_LAYOUT_VERSION.into(),
+        projection: SEMANTIC_PROJECTION_VERSION.into(),
+        embedding_model: SEMANTIC_MODEL_ID.into(),
+        embedding_revision: SEMANTIC_MODEL_REVISION.into(),
+        hotspot_identity: HOTSPOT_IDENTITY_VERSION.into(),
+    }
+}
+
+fn semantic_modeling_database_identity(database_path: &Path) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(normalized_database_key(database_path).as_bytes())
+    )
+}
+
+fn start_semantic_modeling_preview(
+    task: &SemanticModelingTask,
+    app: Option<&tauri::AppHandle>,
+    input_library_revision: i64,
+    paper_total: usize,
+) -> Result<(), String> {
+    let counts = ModelingPreviewCounts {
+        paper_total,
+        emitted_events: 1,
+        ..ModelingPreviewCounts::default()
+    };
+    let event = SemanticModelingPreviewEventV1 {
+        protocol_version: MODELING_PREVIEW_PROTOCOL_VERSION.into(),
+        operation_id: task.preview.operation_id.clone(),
+        database_identity: task.preview.database_identity.clone(),
+        project_id: task.preview.project_id.clone(),
+        input_library_revision,
+        generation: task.preview.generation,
+        sequence: 1,
+        kind: ModelingPreviewEventKind::Start,
+        stage: "text-preparation".into(),
+        batch: ModelingPreviewBatchRange {
+            start: 0,
+            end: 0,
+            total: paper_total,
+        },
+        temporary: true,
+        status: "running".into(),
+        versions: semantic_modeling_preview_versions(),
+        counts,
+        papers: Vec::new(),
+        hotspots: Vec::new(),
+        assignments: Vec::new(),
+        layouts: Vec::new(),
+        lineage: Vec::new(),
+        snapshot_id: None,
+        terminal_reason: None,
+        updated_at_ms: now_millis().min(i64::MAX as u128) as i64,
+    };
+    let reducer = ModelingPreviewReducer::from_start(&event)?;
+    {
+        let mut previews = task
+            .preview
+            .previews
+            .lock()
+            .map_err(|_| "Cannot lock semantic modeling preview registry.".to_string())?;
+        previews.entries.insert(task.preview.key.clone(), reducer);
+        touch_semantic_preview_key(&mut previews.lru, &task.preview.key);
+        evict_semantic_preview_entries(&mut previews);
+    }
+    emit_semantic_modeling_preview(app, &event);
+    #[cfg(feature = "dev-tools")]
+    if let Some(observer) = &task.preview.audit_observer {
+        observer(&event);
+    }
+    Ok(())
+}
+
+fn record_semantic_modeling_preview(
+    task: &SemanticModelingTask,
+    app: Option<&tauri::AppHandle>,
+    kind: ModelingPreviewEventKind,
+    stage: &str,
+    payload: SemanticModelingPreviewPayload,
+    update_counts: impl FnOnce(&mut ModelingPreviewCounts),
+) -> Result<(), String> {
+    let event = {
+        let mut previews = task
+            .preview
+            .previews
+            .lock()
+            .map_err(|_| "Cannot lock semantic modeling preview registry.".to_string())?;
+        let reducer = previews
+            .entries
+            .get_mut(&task.preview.key)
+            .ok_or_else(|| "SEMANTIC_MODELING_PREVIEW_NOT_STARTED".to_string())?;
+        let sequence = reducer.sequence().saturating_add(1);
+        let mut counts = reducer.counts().clone();
+        update_counts(&mut counts);
+        counts.emitted_events = sequence;
+        let (temporary, status) = match kind {
+            ModelingPreviewEventKind::Commit => (false, "committed"),
+            ModelingPreviewEventKind::Cancelled => (true, "cancelled"),
+            ModelingPreviewEventKind::Failed => (true, "failed"),
+            _ if stage == "paused" => (true, "paused"),
+            _ if stage == "committing" => (true, "committing"),
+            _ => (true, "running"),
+        };
+        let event = SemanticModelingPreviewEventV1 {
+            protocol_version: MODELING_PREVIEW_PROTOCOL_VERSION.into(),
+            operation_id: task.preview.operation_id.clone(),
+            database_identity: task.preview.database_identity.clone(),
+            project_id: task.preview.project_id.clone(),
+            input_library_revision: reducer.input_library_revision(),
+            generation: task.preview.generation,
+            sequence,
+            kind,
+            stage: stage.into(),
+            batch: payload.batch,
+            temporary,
+            status: status.into(),
+            versions: reducer.versions().clone(),
+            counts,
+            papers: payload.papers,
+            hotspots: payload.hotspots,
+            assignments: payload.assignments,
+            layouts: payload.layouts,
+            lineage: payload.lineage,
+            snapshot_id: payload.snapshot_id,
+            terminal_reason: payload.terminal_reason,
+            updated_at_ms: now_millis().min(i64::MAX as u128) as i64,
+        };
+        if !reducer.apply(&event) {
+            return Err("SEMANTIC_MODELING_PREVIEW_SEQUENCE_REJECTED".into());
+        }
+        touch_semantic_preview_key(&mut previews.lru, &task.preview.key);
+        event
+    };
+    emit_semantic_modeling_preview(app, &event);
+    #[cfg(feature = "dev-tools")]
+    if let Some(observer) = &task.preview.audit_observer {
+        observer(&event);
+    }
+    Ok(())
+}
+
+fn finish_semantic_modeling_preview(
+    task: &SemanticModelingTask,
+    app: Option<&tauri::AppHandle>,
+    result: Result<&LibraryClusterResult, &str>,
+) {
+    let (kind, stage, payload) = match result {
+        Ok(result) => (
+            ModelingPreviewEventKind::Commit,
+            "complete",
+            SemanticModelingPreviewPayload {
+                snapshot_id: Some(result.snapshot_id.clone()),
+                ..SemanticModelingPreviewPayload::default()
+            },
+        ),
+        Err(reason) if reason.contains("CANCELLED") => (
+            ModelingPreviewEventKind::Cancelled,
+            "cancelled",
+            SemanticModelingPreviewPayload {
+                terminal_reason: Some(reason.to_string()),
+                ..SemanticModelingPreviewPayload::default()
+            },
+        ),
+        Err(reason) => (
+            ModelingPreviewEventKind::Failed,
+            "failed",
+            SemanticModelingPreviewPayload {
+                terminal_reason: Some(reason.to_string()),
+                ..SemanticModelingPreviewPayload::default()
+            },
+        ),
+    };
+    let _ = record_semantic_modeling_preview(task, app, kind, stage, payload, |_| {});
+}
+
+fn commit_semantic_modeling_preview(
+    task: &SemanticModelingTask,
+    app: Option<&tauri::AppHandle>,
+    snapshot_id: &str,
+) {
+    let _ = record_semantic_modeling_preview(
+        task,
+        app,
+        ModelingPreviewEventKind::Commit,
+        "complete",
+        SemanticModelingPreviewPayload {
+            snapshot_id: Some(snapshot_id.to_string()),
+            ..SemanticModelingPreviewPayload::default()
+        },
+        |_| {},
+    );
+    if let Ok(mut progress) = task.progress.lock() {
+        progress.stage = "complete".into();
+        progress.running = false;
+        progress.paused = false;
+        progress.cancellable = false;
+        progress.processed = progress.total;
+        emit_semantic_modeling_progress(app, &progress);
+    }
+}
+
+fn emit_semantic_modeling_preview(
+    app: Option<&tauri::AppHandle>,
+    event: &SemanticModelingPreviewEventV1,
+) {
+    if let Some(app) = app {
+        let _ = app.emit(MODELING_PREVIEW_EVENT_NAME, event.clone());
     }
 }
 
@@ -3672,6 +4000,7 @@ async fn cluster_paper_library(
     database_dir: Option<String>,
     project_id: Option<String>,
     embedding_device: Option<String>,
+    operation_id: Option<String>,
 ) -> Result<LibraryClusterResult, String> {
     let database_dir = resolve_database_dir(&app, database_dir)?;
     let database_path = database_dir.join("research-hotspots-v7.sqlite");
@@ -3680,22 +4009,62 @@ async fn cluster_paper_library(
         semantic_embedding::SemanticEmbeddingDevice::parse(embedding_device.as_deref())?;
     let task_key = cluster_task_key(&database_path, &project_id);
     let permit = state.try_acquire(task_key.clone())?;
-    let modeling_permit = modeling_state.try_start(task_key)?;
+    let modeling_permit = modeling_state.try_start(
+        task_key,
+        semantic_modeling_database_identity(&database_path),
+        project_id.clone(),
+        operation_id,
+    )?;
     let mutation_permit = mutation_state.try_acquire(&database_path, "cluster")?;
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
         let modeling_permit = modeling_permit;
         let _mutation_permit = mutation_permit;
-        cluster_library_from_database_path_controlled(
+        let result = cluster_library_from_database_path_controlled(
             database_path,
             &project_id,
             embedding_device,
             Some(&modeling_permit.task),
             Some(&app),
-        )
+        );
+        if let Err(error) = result.as_ref() {
+            if let Ok(mut progress) = modeling_permit.task.progress.lock() {
+                progress.running = false;
+                progress.paused = false;
+                progress.cancellable = false;
+                progress.stage = if error.contains("CANCELLED") {
+                    "cancelled".into()
+                } else {
+                    "failed".into()
+                };
+                progress.fallback_reason = Some(error.clone());
+                emit_semantic_modeling_progress(Some(&app), &progress);
+            }
+            finish_semantic_modeling_preview(
+                &modeling_permit.task,
+                Some(&app),
+                Err(error.as_str()),
+            );
+        }
+        result
     })
     .await
     .map_err(|error| format!("Hotspot cluster task failed: {error}"))?
+}
+
+#[tauri::command]
+fn get_semantic_modeling_preview(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SemanticModelingRegistry>,
+    database_dir: Option<String>,
+    project_id: Option<String>,
+) -> Result<Option<SemanticModelingPreviewSnapshotV1>, String> {
+    let database_dir = resolve_database_dir(&app, database_dir)?;
+    let key = cluster_task_key(
+        &database_dir.join("research-hotspots-v7.sqlite"),
+        &project_id.unwrap_or_else(default_project_id),
+    );
+    state.preview(&key)
 }
 
 #[tauri::command]
@@ -3726,7 +4095,28 @@ fn control_semantic_modeling(
         &database_dir.join("research-hotspots-v7.sqlite"),
         &project_id.unwrap_or_else(default_project_id),
     );
-    state.control(&key, action.trim())
+    control_semantic_modeling_task(&state, &key, action.trim(), Some(&app))
+}
+
+fn control_semantic_modeling_task(
+    state: &SemanticModelingRegistry,
+    key: &str,
+    action: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<SemanticModelingStatus, String> {
+    let status = state.control(key, action)?;
+    if let Some(task) = state.task(key)? {
+        let _ = record_semantic_modeling_preview(
+            &task,
+            app,
+            ModelingPreviewEventKind::PaperBatch,
+            &status.stage,
+            SemanticModelingPreviewPayload::default(),
+            |_| {},
+        );
+        emit_semantic_modeling_progress(app, &status);
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -3796,6 +4186,9 @@ fn cluster_library_from_database_path_controlled(
         modeling_task,
         app,
     )?;
+    if current_library_revision(&conn, project_id)? != prepared.input_library_revision {
+        return Err("SEMANTIC_MODELING_INPUT_DRIFT".into());
+    }
     if let Some(task) = modeling_task {
         let mut progress = task
             .progress
@@ -3805,7 +4198,10 @@ fn cluster_library_from_database_path_controlled(
         progress.cancellable = false;
         emit_semantic_modeling_progress(app, &progress);
     }
-    write_snapshot_transaction(&conn, &prepared.snapshot)?;
+    let state = write_snapshot_transaction(&conn, &prepared.snapshot)?;
+    if state.active_snapshot_id != prepared.result.snapshot_id {
+        return Err("SEMANTIC_MODELING_COMMIT_MISMATCH".into());
+    }
     if let Some(task) = modeling_task {
         let mut progress = task
             .progress
@@ -3815,6 +4211,8 @@ fn cluster_library_from_database_path_controlled(
         progress.running = false;
         progress.processed = progress.total;
         emit_semantic_modeling_progress(app, &progress);
+        drop(progress);
+        finish_semantic_modeling_preview(task, app, Ok(&prepared.result));
     }
     Ok(prepared.result)
 }
@@ -3883,7 +4281,27 @@ fn prepare_library_cluster_with_control(
     modeling_task: Option<&SemanticModelingTask>,
     app: Option<&tauri::AppHandle>,
 ) -> Result<PreparedLibraryCluster, String> {
+    let input_library_revision = current_library_revision(conn, project_id)?;
     let previous_snapshot = read_unified_galaxy_rows(conn, project_id)?;
+    let paper_total = conn
+        .query_row(
+            "SELECT COUNT(*) FROM papers WHERE project_id = ?1",
+            params![project_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|error| error.to_string())?
+        .max(0) as usize;
+    if let Some(task) = modeling_task {
+        let mut progress = task
+            .progress
+            .lock()
+            .map_err(|_| "Cannot lock semantic modeling status.".to_string())?;
+        progress.stage = "text-preparation".into();
+        progress.total = paper_total;
+        emit_semantic_modeling_progress(app, &progress);
+        drop(progress);
+        let _ = start_semantic_modeling_preview(task, app, input_library_revision, paper_total);
+    }
     let mut stmt = conn
         .prepare("SELECT id, field, title, abstract, year, source, categories, doi, url FROM papers WHERE project_id = ?1")
         .map_err(|error| error.to_string())?;
@@ -3995,19 +4413,81 @@ fn prepare_library_cluster_with_control(
                 .map(|candidate| candidate.semantic_document.clone())
         })
         .collect::<Vec<_>>();
+    let visual_sample_ids = deterministic_visual_sample(
+        semantic_documents
+            .iter()
+            .map(|document| document.paper_id.as_str()),
+        MODELING_PREVIEW_SAMPLE_LIMIT,
+    );
+    let visual_sample_set = visual_sample_ids.iter().cloned().collect::<HashSet<_>>();
     if let Some(task) = modeling_task {
-        let mut progress = task
-            .progress
-            .lock()
-            .map_err(|_| "Cannot lock semantic modeling status.".to_string())?;
-        progress.stage = "text-preparation".into();
-        progress.total = semantic_documents.len();
-        emit_semantic_modeling_progress(app, &progress);
+        for (batch_index, chunk) in visual_sample_ids
+            .chunks(MODELING_PREVIEW_BATCH_LIMIT)
+            .enumerate()
+        {
+            let start = batch_index * MODELING_PREVIEW_BATCH_LIMIT;
+            let papers = chunk
+                .iter()
+                .map(|paper_id| ModelingPreviewPaper {
+                    paper_id: paper_id.clone(),
+                    slot: stable_paper_slot(paper_id),
+                    embedding_state: "pending".into(),
+                    representative: false,
+                })
+                .collect::<Vec<_>>();
+            let visible_count = visual_sample_ids.len();
+            let _ = record_semantic_modeling_preview(
+                task,
+                app,
+                ModelingPreviewEventKind::PaperBatch,
+                "text-preparation",
+                SemanticModelingPreviewPayload {
+                    batch: ModelingPreviewBatchRange {
+                        start,
+                        end: start + papers.len(),
+                        total: visible_count,
+                    },
+                    papers,
+                    ..SemanticModelingPreviewPayload::default()
+                },
+                |counts| counts.visible_papers = visible_count,
+            );
+        }
+        for (batch_index, chunk) in hotspots.chunks(MODELING_PREVIEW_BATCH_LIMIT).enumerate() {
+            let start = batch_index * MODELING_PREVIEW_BATCH_LIMIT;
+            let preview_hotspots = chunk
+                .iter()
+                .map(|hotspot| ModelingPreviewHotspot {
+                    hotspot_id: hotspot.id.clone(),
+                    label: hotspot.label.clone(),
+                    field: hotspot.field.clone(),
+                    paper_count: hotspot.paper_count,
+                })
+                .collect::<Vec<_>>();
+            let hotspot_count = hotspots.len();
+            let _ = record_semantic_modeling_preview(
+                task,
+                app,
+                ModelingPreviewEventKind::ProtoHotspotBatch,
+                "proto-hotspots",
+                SemanticModelingPreviewPayload {
+                    batch: ModelingPreviewBatchRange {
+                        start,
+                        end: start + preview_hotspots.len(),
+                        total: hotspot_count,
+                    },
+                    hotspots: preview_hotspots,
+                    ..SemanticModelingPreviewPayload::default()
+                },
+                |counts| counts.proto_hotspots = hotspot_count,
+            );
+        }
     }
     let default_control = semantic_embedding::SemanticEmbeddingControl::default();
     let control = modeling_task
         .map(|task| &task.control)
         .unwrap_or(&default_control);
+    let mut embedding_states = HashMap::<String, String>::new();
     let (embedding_records, _embedding_provider, _embedding_fallback_reason) =
         semantic_embedding::resolve_embedding_records_with_progress(
             conn,
@@ -4017,9 +4497,13 @@ fn prepare_library_cluster_with_control(
             now_millis().min(i64::MAX as u128) as i64,
             control,
             |embedding_progress| {
+                for paper_id in &embedding_progress.paper_ids {
+                    embedding_states
+                        .insert(paper_id.clone(), embedding_progress.embedding_state.clone());
+                }
                 if let Some(task) = modeling_task {
                     if let Ok(mut progress) = task.progress.lock() {
-                        progress.stage = embedding_progress.stage;
+                        progress.stage = embedding_progress.stage.clone();
                         progress.processed = embedding_progress.processed;
                         progress.total = embedding_progress.total;
                         progress.cached = embedding_progress.cached;
@@ -4029,13 +4513,73 @@ fn prepare_library_cluster_with_control(
                         progress.paused = task.control.is_paused();
                         emit_semantic_modeling_progress(app, &progress);
                     }
+                    let visible_paper_ids = embedding_progress
+                        .paper_ids
+                        .iter()
+                        .filter(|paper_id| visual_sample_set.contains(*paper_id))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if visible_paper_ids.is_empty() {
+                        let processed = embedding_progress.processed;
+                        let cached = embedding_progress.cached;
+                        let inferred = embedding_progress.inferred;
+                        let _ = record_semantic_modeling_preview(
+                            task,
+                            app,
+                            ModelingPreviewEventKind::PaperBatch,
+                            &embedding_progress.stage,
+                            SemanticModelingPreviewPayload::default(),
+                            |counts| {
+                                counts.paper_processed = processed;
+                                counts.paper_cached = cached;
+                                counts.paper_inferred = inferred;
+                            },
+                        );
+                    }
+                    for (batch_index, chunk) in visible_paper_ids
+                        .chunks(MODELING_PREVIEW_BATCH_LIMIT)
+                        .enumerate()
+                    {
+                        let start = batch_index * MODELING_PREVIEW_BATCH_LIMIT;
+                        let papers = chunk
+                            .iter()
+                            .map(|paper_id| ModelingPreviewPaper {
+                                paper_id: paper_id.clone(),
+                                slot: stable_paper_slot(paper_id),
+                                embedding_state: embedding_progress.embedding_state.clone(),
+                                representative: false,
+                            })
+                            .collect::<Vec<_>>();
+                        let processed = embedding_progress.processed;
+                        let cached = embedding_progress.cached;
+                        let inferred = embedding_progress.inferred;
+                        let _ = record_semantic_modeling_preview(
+                            task,
+                            app,
+                            ModelingPreviewEventKind::PaperBatch,
+                            &embedding_progress.stage,
+                            SemanticModelingPreviewPayload {
+                                batch: ModelingPreviewBatchRange {
+                                    start,
+                                    end: start + papers.len(),
+                                    total: visible_paper_ids.len(),
+                                },
+                                papers,
+                                ..SemanticModelingPreviewPayload::default()
+                            },
+                            |counts| {
+                                counts.paper_processed = processed;
+                                counts.paper_cached = cached;
+                                counts.paper_inferred = inferred;
+                            },
+                        );
+                    }
                 }
             },
         )?;
     if let Some(task) = modeling_task {
-        if task.control.is_cancelled() {
-            return Err("SEMANTIC_MODELING_CANCELLED".into());
-        }
+        // Cache-only runs have no inference loop; honor a pause at this boundary too.
+        task.control.wait_for_permission()?;
         let mut progress = task
             .progress
             .lock()
@@ -4176,6 +4720,128 @@ fn prepare_library_cluster_with_control(
         }
     }
 
+    let representative_ids = memberships
+        .iter()
+        .filter(|membership| membership.representative_rank.is_some())
+        .map(|membership| membership.paper_id.clone())
+        .collect::<HashSet<_>>();
+    let mut visible_paper_ids = visual_sample_set.clone();
+    visible_paper_ids.extend(representative_ids.iter().cloned());
+    if let Some(task) = modeling_task {
+        let mut representative_papers = representative_ids
+            .iter()
+            .map(|paper_id| ModelingPreviewPaper {
+                paper_id: paper_id.clone(),
+                slot: stable_paper_slot(paper_id),
+                embedding_state: embedding_states
+                    .get(paper_id)
+                    .cloned()
+                    .unwrap_or_else(|| "ready".into()),
+                representative: true,
+            })
+            .collect::<Vec<_>>();
+        representative_papers.sort_by(|left, right| left.paper_id.cmp(&right.paper_id));
+        for (batch_index, chunk) in representative_papers
+            .chunks(MODELING_PREVIEW_BATCH_LIMIT)
+            .enumerate()
+        {
+            let start = batch_index * MODELING_PREVIEW_BATCH_LIMIT;
+            let _ = record_semantic_modeling_preview(
+                task,
+                app,
+                ModelingPreviewEventKind::PaperBatch,
+                "local-pca3",
+                SemanticModelingPreviewPayload {
+                    batch: ModelingPreviewBatchRange {
+                        start,
+                        end: start + chunk.len(),
+                        total: representative_papers.len(),
+                    },
+                    papers: chunk.to_vec(),
+                    ..SemanticModelingPreviewPayload::default()
+                },
+                |counts| counts.visible_papers = visible_paper_ids.len(),
+            );
+        }
+
+        let visible_memberships = memberships
+            .iter()
+            .filter(|membership| visible_paper_ids.contains(&membership.paper_id))
+            .collect::<Vec<_>>();
+        for (batch_index, chunk) in visible_memberships
+            .chunks(MODELING_PREVIEW_BATCH_LIMIT)
+            .enumerate()
+        {
+            let start = batch_index * MODELING_PREVIEW_BATCH_LIMIT;
+            let assignments = chunk
+                .iter()
+                .map(|membership| ModelingPreviewAssignment {
+                    paper_id: membership.paper_id.clone(),
+                    hotspot_id: membership.hotspot_id.clone(),
+                })
+                .collect::<Vec<_>>();
+            let total_memberships = memberships.len();
+            let _ = record_semantic_modeling_preview(
+                task,
+                app,
+                ModelingPreviewEventKind::AssignmentDelta,
+                "assignments",
+                SemanticModelingPreviewPayload {
+                    batch: ModelingPreviewBatchRange {
+                        start,
+                        end: start + assignments.len(),
+                        total: visible_memberships.len(),
+                    },
+                    assignments,
+                    ..SemanticModelingPreviewPayload::default()
+                },
+                |counts| counts.assignments = total_memberships,
+            );
+        }
+
+        let mut layouts = hotspots
+            .iter()
+            .map(|hotspot| ModelingPreviewLayout {
+                entity_kind: "hotspot".into(),
+                entity_id: hotspot.id.clone(),
+                x: quantize_preview_coordinate(hotspot.coordinates.x),
+                y: quantize_preview_coordinate(hotspot.coordinates.y),
+                z: quantize_preview_coordinate(hotspot.coordinates.z),
+            })
+            .collect::<Vec<_>>();
+        layouts.extend(
+            visible_memberships
+                .iter()
+                .map(|membership| ModelingPreviewLayout {
+                    entity_kind: "paper".into(),
+                    entity_id: membership.paper_id.clone(),
+                    x: quantize_preview_coordinate(membership.x),
+                    y: quantize_preview_coordinate(membership.y),
+                    z: quantize_preview_coordinate(membership.z),
+                }),
+        );
+        for (batch_index, chunk) in layouts.chunks(MODELING_PREVIEW_BATCH_LIMIT).enumerate() {
+            let start = batch_index * MODELING_PREVIEW_BATCH_LIMIT;
+            let total_layouts = memberships.len() + hotspots.len();
+            let _ = record_semantic_modeling_preview(
+                task,
+                app,
+                ModelingPreviewEventKind::LayoutDelta,
+                "layout",
+                SemanticModelingPreviewPayload {
+                    batch: ModelingPreviewBatchRange {
+                        start,
+                        end: start + chunk.len(),
+                        total: layouts.len(),
+                    },
+                    layouts: chunk.to_vec(),
+                    ..SemanticModelingPreviewPayload::default()
+                },
+                |counts| counts.layouts = total_layouts,
+            );
+        }
+    }
+
     let snapshot_id = format!("{}:v20:{}", project_id, timestamp);
     if let Some(task) = modeling_task {
         let mut progress = task
@@ -4195,6 +4861,40 @@ fn prepare_library_cluster_with_control(
         &timestamp,
         current_library_revision(conn, project_id)?,
     )?;
+    if let Some(task) = modeling_task {
+        let preview_lineage = lineage
+            .iter()
+            .map(|item| ModelingPreviewLineage {
+                from_hotspot_id: item.from_hotspot_id.clone(),
+                to_hotspot_id: item.to_hotspot_id.clone(),
+                relation_type: item.relation_type.clone(),
+                member_overlap: item.member_overlap,
+                identity_key_match: item.identity_key_match,
+            })
+            .collect::<Vec<_>>();
+        for (batch_index, chunk) in preview_lineage
+            .chunks(MODELING_PREVIEW_BATCH_LIMIT)
+            .enumerate()
+        {
+            let start = batch_index * MODELING_PREVIEW_BATCH_LIMIT;
+            let _ = record_semantic_modeling_preview(
+                task,
+                app,
+                ModelingPreviewEventKind::LineageDelta,
+                "hotspot-lineage",
+                SemanticModelingPreviewPayload {
+                    batch: ModelingPreviewBatchRange {
+                        start,
+                        end: start + chunk.len(),
+                        total: preview_lineage.len(),
+                    },
+                    lineage: chunk.to_vec(),
+                    ..SemanticModelingPreviewPayload::default()
+                },
+                |counts| counts.lineage = lineage.len(),
+            );
+        }
+    }
     let snapshot_hotspots = hotspots
         .iter()
         .enumerate()
@@ -4240,7 +4940,11 @@ fn prepare_library_cluster_with_control(
         ),
         hotspots,
     };
-    Ok(PreparedLibraryCluster { snapshot, result })
+    Ok(PreparedLibraryCluster {
+        snapshot,
+        result,
+        input_library_revision,
+    })
 }
 
 fn emit_semantic_modeling_progress(
@@ -4256,6 +4960,11 @@ fn commit_prepared_library_cluster(
     tx: &Transaction<'_>,
     prepared: &PreparedLibraryCluster,
 ) -> Result<LibraryClusterResult, String> {
+    if current_library_revision(tx, &prepared.snapshot.project_id)?
+        != prepared.input_library_revision
+    {
+        return Err("SEMANTIC_MODELING_INPUT_DRIFT".into());
+    }
     write_snapshot_in_transaction(tx, &prepared.snapshot)?;
     Ok(prepared.result.clone())
 }
@@ -7280,6 +7989,264 @@ pub fn audit_galaxy_semantic_layout_database(root: &Path) -> Result<serde_json::
         "maximumRepeatCoordinateError": maximum_repeat_error,
         "algorithmVersion": state.algorithm_version,
         "snapshotId": repeated_state.active_snapshot_id,
+    }))
+}
+
+#[cfg(feature = "dev-tools")]
+pub fn audit_semantic_modeling_preview(root: &Path) -> Result<serde_json::Value, String> {
+    fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    let database_path = root.join("semantic-modeling-preview-audit.sqlite");
+    research_hotspots_core::cleanup_sqlite_artifacts(&database_path);
+    let conn = Connection::open(&database_path).map_err(|error| error.to_string())?;
+    initialize_library_database(&conn)?;
+    let project_id = "project-default";
+    let timestamp = now_millis_string();
+    const FIELDS: [(&str, &str); 4] = [
+        ("Artificial Intelligence", "neural reasoning agents"),
+        ("Information Science", "knowledge retrieval metadata"),
+        ("Economics", "causal markets forecasting"),
+        ("Astronomy", "stellar galaxy observation"),
+    ];
+    for index in 0..48 {
+        let (field, terms) = FIELDS[index / 12];
+        conn.execute(
+            "INSERT INTO papers(
+               id,project_id,source,title,abstract,authors,categories,field,published_date,year,
+               url,doi,created_at,updated_at,search_blob
+             ) VALUES(?1,?2,'preview-audit',?3,?4,'Audit Author',?5,?6,'2026',2026,NULL,NULL,?7,?7,?8)",
+            params![
+                format!("preview-paper-{index:03}"),
+                project_id,
+                format!("{field} preview study {index:03}"),
+                format!("{terms} deterministic preview evidence batch {index}"),
+                terms,
+                field,
+                timestamp,
+                format!("{field} {terms} preview evidence {index}"),
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+
+    let registry = SemanticModelingRegistry::default();
+    let key = cluster_task_key(&database_path, project_id);
+    let permit = registry.try_start(
+        key.clone(),
+        semantic_modeling_database_identity(&database_path),
+        project_id.into(),
+        Some("preview-audit-success".into()),
+    )?;
+    let prepared = prepare_library_cluster_with_control(
+        &conn,
+        project_id,
+        semantic_embedding::SemanticEmbeddingDevice::Cpu,
+        Some(&permit.task),
+        None,
+    )?;
+    if read_analysis_state(&conn, project_id)?.is_some() {
+        return Err("MODELING_PREVIEW_AUDIT_PRECOMMIT_POLLUTION".into());
+    }
+    let before_commit = registry
+        .preview(&key)?
+        .ok_or_else(|| "MODELING_PREVIEW_AUDIT_PREVIEW_MISSING".to_string())?;
+    if before_commit.status != "running"
+        || !before_commit.temporary
+        || before_commit.counts.paper_total != 48
+        || before_commit.counts.paper_processed != 48
+        || before_commit.counts.assignments != 48
+        || before_commit.papers.len() != 48
+        || before_commit.hotspots.is_empty()
+        || before_commit.layouts.len() < 48
+    {
+        return Err("MODELING_PREVIEW_AUDIT_PRECOMMIT_STATE_INVALID".into());
+    }
+    let committed_state = write_snapshot_transaction(&conn, &prepared.snapshot)?;
+    commit_semantic_modeling_preview(&permit.task, None, &prepared.result.snapshot_id);
+    let committed = registry
+        .preview(&key)?
+        .ok_or_else(|| "MODELING_PREVIEW_AUDIT_COMMIT_PREVIEW_MISSING".to_string())?;
+    if committed.status != "committed"
+        || committed.temporary
+        || committed.snapshot_id.as_deref() != Some(committed_state.active_snapshot_id.as_str())
+    {
+        return Err("MODELING_PREVIEW_AUDIT_COMMIT_STATE_INVALID".into());
+    }
+    let stable_snapshot_id = committed_state.active_snapshot_id.clone();
+    drop(permit);
+
+    let drift_permit = registry.try_start(
+        key.clone(),
+        semantic_modeling_database_identity(&database_path),
+        project_id.into(),
+        Some("preview-audit-drift".into()),
+    )?;
+    let drift_prepared = prepare_library_cluster_with_control(
+        &conn,
+        project_id,
+        semantic_embedding::SemanticEmbeddingDevice::Cpu,
+        Some(&drift_permit.task),
+        None,
+    )?;
+    let drift_preview = registry
+        .preview(&key)?
+        .ok_or_else(|| "MODELING_PREVIEW_AUDIT_DRIFT_PREVIEW_MISSING".to_string())?;
+    if drift_preview.lineage.is_empty()
+        || drift_preview.counts.lineage != drift_preview.lineage.len()
+    {
+        return Err("MODELING_PREVIEW_AUDIT_LINEAGE_DELTA_MISSING".into());
+    }
+    conn.execute(
+        "UPDATE library_revision_state SET revision=revision+1,updated_at_ms=?2 WHERE project_id=?1",
+        params![project_id, now_millis().min(i64::MAX as u128) as i64],
+    )
+    .map_err(|error| error.to_string())?;
+    let drift_error = {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        let error = match commit_prepared_library_cluster(&tx, &drift_prepared) {
+            Ok(_) => return Err("MODELING_PREVIEW_AUDIT_DRIFT_COMMIT_SUCCEEDED".into()),
+            Err(error) => error,
+        };
+        drop(tx);
+        error
+    };
+    finish_semantic_modeling_preview(&drift_permit.task, None, Err(drift_error.as_str()));
+    let after_drift = read_analysis_state(&conn, project_id)?
+        .ok_or_else(|| "MODELING_PREVIEW_AUDIT_ACTIVE_SNAPSHOT_LOST".to_string())?;
+    if drift_error != "SEMANTIC_MODELING_INPUT_DRIFT"
+        || after_drift.active_snapshot_id != stable_snapshot_id
+    {
+        return Err("MODELING_PREVIEW_AUDIT_DRIFT_GUARD_FAILED".into());
+    }
+    drop(drift_permit);
+
+    let cancel_permit = registry.try_start(
+        key.clone(),
+        semantic_modeling_database_identity(&database_path),
+        project_id.into(),
+        Some("preview-audit-cancel".into()),
+    )?;
+    cancel_permit.task.control.cancel();
+    let cancel_error = match prepare_library_cluster_with_control(
+        &conn,
+        project_id,
+        semantic_embedding::SemanticEmbeddingDevice::Cpu,
+        Some(&cancel_permit.task),
+        None,
+    ) {
+        Ok(_) => return Err("MODELING_PREVIEW_AUDIT_CANCEL_PREPARE_SUCCEEDED".into()),
+        Err(error) => error,
+    };
+    finish_semantic_modeling_preview(&cancel_permit.task, None, Err(cancel_error.as_str()));
+    let cancelled = registry
+        .preview(&key)?
+        .ok_or_else(|| "MODELING_PREVIEW_AUDIT_CANCEL_PREVIEW_MISSING".to_string())?;
+    if cancelled.status != "cancelled"
+        || read_analysis_state(&conn, project_id)?
+            .map(|state| state.active_snapshot_id != stable_snapshot_id)
+            .unwrap_or(true)
+    {
+        return Err("MODELING_PREVIEW_AUDIT_CANCEL_GUARD_FAILED".into());
+    }
+    drop(cancel_permit);
+
+    let control_permit = registry.try_start(
+        key.clone(),
+        semantic_modeling_database_identity(&database_path),
+        project_id.into(),
+        Some("preview-audit-control".into()),
+    )?;
+    start_semantic_modeling_preview(&control_permit.task, None, 1, 48)?;
+    let paused_status = registry.control(&key, "pause")?;
+    record_semantic_modeling_preview(
+        &control_permit.task,
+        None,
+        ModelingPreviewEventKind::PaperBatch,
+        &paused_status.stage,
+        SemanticModelingPreviewPayload::default(),
+        |_| {},
+    )?;
+    let paused = registry
+        .preview(&key)?
+        .ok_or_else(|| "MODELING_PREVIEW_AUDIT_PAUSED_PREVIEW_MISSING".to_string())?;
+    let resumed_status = registry.control(&key, "resume")?;
+    record_semantic_modeling_preview(
+        &control_permit.task,
+        None,
+        ModelingPreviewEventKind::PaperBatch,
+        &resumed_status.stage,
+        SemanticModelingPreviewPayload::default(),
+        |_| {},
+    )?;
+    let resumed = registry
+        .preview(&key)?
+        .ok_or_else(|| "MODELING_PREVIEW_AUDIT_RESUMED_PREVIEW_MISSING".to_string())?;
+    finish_semantic_modeling_preview(
+        &control_permit.task,
+        None,
+        Err("SEMANTIC_MODELING_BACKEND_FAILED"),
+    );
+    let failed = registry
+        .preview(&key)?
+        .ok_or_else(|| "MODELING_PREVIEW_AUDIT_FAILED_PREVIEW_MISSING".to_string())?;
+    if paused.status != "paused"
+        || resumed.status != "running"
+        || failed.status != "failed"
+        || !failed.temporary
+        || read_analysis_state(&conn, project_id)?
+            .map(|state| state.active_snapshot_id != stable_snapshot_id)
+            .unwrap_or(true)
+    {
+        return Err("MODELING_PREVIEW_AUDIT_CONTROL_OR_FAILURE_GUARD_FAILED".into());
+    }
+    drop(control_permit);
+
+    let control_recovery = semantic_modeling_preview_audit::audit_control_recovery(&database_path)?;
+
+    for index in 0..9 {
+        let scope_key = format!("preview-audit-scope-{index}");
+        let scope_permit = registry.try_start(
+            scope_key,
+            format!("database-{index}"),
+            project_id.into(),
+            Some(format!("preview-audit-lru-{index}")),
+        )?;
+        start_semantic_modeling_preview(&scope_permit.task, None, 1, 0)?;
+        finish_semantic_modeling_preview(
+            &scope_permit.task,
+            None,
+            Err("SEMANTIC_MODELING_PREVIEW_SCOPE_COMPLETE"),
+        );
+    }
+    let retained_scope_count = registry
+        .previews
+        .lock()
+        .map_err(|_| "MODELING_PREVIEW_AUDIT_CACHE_LOCK_FAILED".to_string())?
+        .entries
+        .len();
+    if retained_scope_count != SEMANTIC_MODELING_PREVIEW_SCOPE_LIMIT {
+        return Err("MODELING_PREVIEW_AUDIT_SCOPE_LIMIT_FAILED".into());
+    }
+
+    Ok(serde_json::json!({
+        "status": "PASS",
+        "paperCount": committed.counts.paper_total,
+        "visiblePaperCount": committed.papers.len(),
+        "hotspotCount": committed.hotspots.len(),
+        "assignmentCount": committed.counts.assignments,
+        "layoutCount": committed.counts.layouts,
+        "lineageCount": committed.counts.lineage,
+        "secondRunLineageCount": drift_preview.counts.lineage,
+        "sequence": committed.sequence,
+        "snapshotId": stable_snapshot_id,
+        "precommitActiveSnapshot": null,
+        "revisionDrift": drift_error,
+        "cancelledStatus": cancelled.status,
+        "pauseResumeStatus": [paused.status, resumed.status],
+        "failedStatus": failed.status,
+        "retainedScopeCount": retained_scope_count,
+        "controlRecovery": control_recovery,
     }))
 }
 
@@ -13283,6 +14250,7 @@ pub fn run() {
             clean_paper_library,
             cluster_paper_library,
             get_semantic_modeling_status,
+            get_semantic_modeling_preview,
             control_semantic_modeling,
             get_semantic_embedding_capabilities,
             export_hotspot_evidence,

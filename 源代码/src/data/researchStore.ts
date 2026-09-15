@@ -522,21 +522,26 @@ export async function updatePipelineJob(stage: PipelineJob["stage"], patch: Part
   const jobs = filterProject(await db.getAll(JOB_STORE), projectId);
   const databaseKey = patch.databaseKey ?? "";
   const executionSessionId = patch.executionSessionId ?? "";
-  const existing = jobs.find((job) => (
-    job.stage === stage
-      && (job.databaseKey ?? "") === databaseKey
-      && (job.executionSessionId ?? "") === executionSessionId
-  ));
+  const existing = jobs
+    .filter((job) => (
+      job.stage === stage
+        && (job.databaseKey ?? "") === databaseKey
+        && (job.executionSessionId ?? "") === executionSessionId
+    ))
+    .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0];
   const timestamp = nowIso();
+  const startNewRun = patch.status === "running" && existing?.status !== "running";
   const saved: PipelineJob = {
-    id: existing?.id ?? scopedId(projectId, `job-${stage}-${executionSessionId || "legacy"}-${timestamp}`),
+    id: !startNewRun && existing?.id
+      ? existing.id
+      : scopedId(projectId, `job-${stage}-${executionSessionId || "legacy"}-${timestamp}`),
     projectId,
     stage,
-    title: existing?.title ?? stage,
-    status: existing?.status ?? "queued",
-    detail: existing?.detail ?? "",
-    progress: existing?.progress ?? 0,
-    createdAt: existing?.createdAt ?? timestamp,
+    title: !startNewRun && existing?.title ? existing.title : stage,
+    status: !startNewRun && existing?.status ? existing.status : "queued",
+    detail: !startNewRun && existing?.detail ? existing.detail : "",
+    progress: !startNewRun && existing ? existing.progress : 0,
+    createdAt: !startNewRun && existing?.createdAt ? existing.createdAt : timestamp,
     updatedAt: timestamp,
     ...patch,
   };
@@ -1022,6 +1027,65 @@ function normalizeSettings(settings: Partial<AiSettings>, projectId = DEFAULT_PR
     mysql: normalizeMysqlSettings(settings.mysql),
     updatedAt: settings.updatedAt ?? fallback.updatedAt,
   };
+}
+
+export async function reconcileInterruptedPipelineJobs({
+  executionSessionId,
+  recoveredOperationId,
+  recoveredStatus,
+  databaseKey,
+  projectId,
+}: {
+  executionSessionId: string;
+  recoveredOperationId?: string;
+  recoveredStatus?: string;
+  databaseKey?: string;
+  projectId?: string;
+}) {
+  const db = await getDb();
+  await ensureProjectState(db);
+  const running = (await db.getAll(JOB_STORE)).filter((job) => job.status === "running");
+  if (running.length === 0) return 0;
+  const timestamp = nowIso();
+  const tx = db.transaction(JOB_STORE, "readwrite");
+  await Promise.all(running.map((job) => {
+    const recovered = Boolean(
+      recoveredOperationId
+        && job.id === recoveredOperationId
+        && job.projectId === projectId
+        && (job.databaseKey ?? "") === (databaseKey ?? ""),
+    );
+    if (recovered) {
+      const status: PipelineJob["status"] = recoveredStatus === "committed"
+        ? "done"
+        : recoveredStatus === "failed"
+          ? "failed"
+          : recoveredStatus === "cancelled"
+            ? "interrupted"
+            : "running";
+      return tx.store.put({
+        ...job,
+        executionSessionId,
+        status,
+        progress: status === "done" ? 100 : job.progress,
+        detail: status === "running"
+          ? "已从当前后端进程恢复真实建模预览。"
+          : status === "done"
+            ? "建模已在页面重载期间完成。"
+            : job.detail,
+        updatedAt: timestamp,
+      });
+    }
+    return tx.store.put({
+      ...job,
+      status: "interrupted" as const,
+      detail: "应用进程已重启，先前的本地建模任务已中断，请重新发起。",
+      progress: Math.min(job.progress, 99),
+      updatedAt: timestamp,
+    });
+  }));
+  await tx.done;
+  return running.length;
 }
 
 async function migrateSideraCachePolicies(db: IDBPDatabase<ResearchDb>) {

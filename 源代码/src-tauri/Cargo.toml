@@ -82,6 +82,11 @@ path = "src/bin/audit_galaxy_semantic_layout.rs"
 required-features = ["dev-tools"]
 
 [[bin]]
+name = "audit_semantic_modeling_preview"
+path = "src/bin/audit_semantic_modeling_preview.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
 name = "audit_agent_immersive_background"
 path = "src/bin/audit_agent_immersive_background.rs"
 required-features = ["dev-tools"]

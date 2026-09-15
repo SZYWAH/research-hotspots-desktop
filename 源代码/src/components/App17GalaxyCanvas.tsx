@@ -53,7 +53,7 @@ import type {
   AgentTheoryScreenLodWorkerSelectionResponse,
 } from "../lib/agentTheoryScreenLodWorkerProtocol";
 import {
-  createAgentTheoryVisibilityEnvelope,
+  createAgentTheoryVisibilityEnvelope as createPopulationVisibilityEnvelope,
   createEmptyAgentTheoryVisibilityGuardSnapshot,
   isAgentTheoryVisibilitySafe,
   scoreAgentTheoryVisibility,
@@ -1855,6 +1855,13 @@ export function App17GalaxyCanvas({
       persistentRenderCoreRef.current = renderCore;
     }
     const { scene, camera, renderer } = renderCore;
+    // All main-thread visibility gates share the same population as the worker.
+    function createAgentTheoryVisibilityEnvelope(viewWidth: number, viewHeight: number) {
+      return createPopulationVisibilityEnvelope(viewWidth, viewHeight, {
+        paperCount: sceneData.papers.length,
+        hotspotCount: sceneData.hotspots.length,
+      });
+    }
     scene.clear();
     scene.background = visualProfile === "analysis" ? new THREE.Color(0x000000) : null;
     camera.fov = APP17_CAMERA_FOV;

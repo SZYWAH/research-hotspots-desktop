@@ -274,6 +274,7 @@ import {
   replaceV20HotspotCache,
   replacePaperLibrary,
   reconcileInterruptedAiTaskLogs,
+  reconcileInterruptedPipelineJobs,
   renameProject,
   restoreBackupData,
   saveAiSettings,
@@ -323,6 +324,7 @@ import {
   getLibraryMutationStatus,
   getLibrarySetupState,
   getSemanticEmbeddingCapabilities,
+  getSemanticModelingPreview,
   getSemanticModelingStatus,
   getPaperLibraryFacets,
   getPaperLibraryStatus,
@@ -342,6 +344,7 @@ import {
   listImportReviewBatches,
   listImportReviewCommitHistory,
   loadApp17Galaxy,
+  listenSemanticModelingPreview,
   openExternalUrl,
   openPaperDocumentVersion,
   openImportReviewBatch,
@@ -388,6 +391,14 @@ import {
   type SemanticModelingStatus,
 } from "./lib/desktop";
 import { formatDateTime, nowIso } from "./lib/dates";
+import {
+  MODELING_PREVIEW_UI_THROTTLE_MS,
+  isTerminalModelingPreview,
+  needsModelingPreviewRecovery,
+  reduceModelingPreview,
+  selectNewerModelingPreview,
+  type SemanticModelingPreviewSnapshotV1,
+} from "./lib/modelingPreview";
 import { analyzePaperImport } from "./lib/importers";
 import { auditReport, buildReportEvidenceProfile, evaluateReportQuality, reportToHtml } from "./lib/references";
 import type {
@@ -863,6 +874,7 @@ export default function App() {
   const institutionBrowserImmersiveActiveRef = useRef(false);
   const galaxySessionsRef = useRef(new Map<string, GalaxySessionState>());
   const galaxyRequestsRef = useRef(new Map<string, Promise<void>>());
+  const galaxyRequestTokensRef = useRef(new Map<string, object>());
   const refreshRequestSequenceRef = useRef(0);
   const piSessionRef = useRef<SideraPiSessionInfo | null>(null);
   const piActiveConversationRef = useRef<SideraConversationSummary | null>(null);
@@ -1200,11 +1212,17 @@ export default function App() {
     const pending = galaxyRequestsRef.current.get(key);
     if (pending) return pending;
 
+    const requestToken = {};
+    galaxyRequestTokensRef.current.set(key, requestToken);
+    const publish = (next: GalaxySessionState) => {
+      if (galaxyRequestTokensRef.current.get(key) === requestToken) updateGalaxySession(key, next);
+    };
+
     const task = (async () => {
       let previous = galaxySessionsRef.current.get(key) ?? EMPTY_GALAXY_SESSION;
 
       if (galaxyVisualReview) {
-        updateGalaxySession(key, {
+        publish({
           ...previous,
           loading: true,
           error: "",
@@ -1216,7 +1234,7 @@ export default function App() {
             ? await loadApp17Galaxy({ projectId: project.id, mode: "nebula" })
             : await getApp17GalaxyPayload({ projectId: project.id, mode: "nebula" });
           if (!payload.ready || payload.hotspots.length === 0) throw new Error(payload.message || "视觉快照中没有 app17 热点。");
-          updateGalaxySession(key, {
+          publish({
             payload,
             loading: false,
             error: "",
@@ -1224,7 +1242,7 @@ export default function App() {
             phase: "ready",
           });
         } catch (error) {
-          updateGalaxySession(key, {
+          publish({
             ...previous,
             loading: false,
             error: error instanceof Error ? error.message : String(error),
@@ -1235,10 +1253,10 @@ export default function App() {
         return;
       }
 
-      updateGalaxySession(key, { ...previous, loading: true, error: "", notice: "正在读取统一 V20 星图快照…", phase: "cache" });
+      publish({ ...previous, loading: true, error: "", notice: "正在读取统一 V20 星图快照…", phase: "cache" });
       try {
         const payload = await getV20GalaxyPayload({ databaseDir: nextSettings.databaseDir, projectId: project.id, mode: "nebula" });
-        updateGalaxySession(key, {
+        publish({
           payload,
           loading: false,
           error: payload.ready ? "" : payload.message,
@@ -1247,7 +1265,7 @@ export default function App() {
         });
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error || "统一 V20 星图快照读取失败。");
-        updateGalaxySession(key, { ...previous, loading: false, error: errorMessage, notice: "", phase: "error" });
+        publish({ ...previous, loading: false, error: errorMessage, notice: "", phase: "error" });
       }
     })();
 
@@ -1255,7 +1273,8 @@ export default function App() {
     try {
       await task;
     } finally {
-      galaxyRequestsRef.current.delete(key);
+      if (galaxyRequestsRef.current.get(key) === task) galaxyRequestsRef.current.delete(key);
+      if (galaxyRequestTokensRef.current.get(key) === requestToken) galaxyRequestTokensRef.current.delete(key);
     }
   }
 
@@ -1287,6 +1306,7 @@ export default function App() {
         const currentSession = galaxySessionsRef.current.get(sessionKey);
         if (currentSession?.payload?.snapshotId !== snapshot.snapshotId) {
           galaxySessionsRef.current.delete(sessionKey);
+          galaxyRequestTokensRef.current.delete(sessionKey);
           galaxyRequestsRef.current.delete(sessionKey);
           refreshGalaxySessions((revision) => revision + 1);
         }
@@ -1413,6 +1433,16 @@ export default function App() {
             });
           }
         }
+        const recoveredPreview = isDesktopRuntime() && !galaxyVisualReview
+          ? await getSemanticModelingPreview(nextSettings.databaseDir, nextProject.id).catch(() => undefined)
+          : undefined;
+        await reconcileInterruptedPipelineJobs({
+          executionSessionId: PIPELINE_EXECUTION_SESSION_ID,
+          recoveredOperationId: recoveredPreview?.operationId,
+          recoveredStatus: recoveredPreview?.status,
+          databaseKey: nextSettings.databaseDir,
+          projectId: nextProject.id,
+        });
         if (mounted) {
           await refreshAll();
           if (!bypassSideraBoot) {
@@ -9222,8 +9252,11 @@ function GalaxyView({
   const yearDistribution = useMemo(() => (hotspotEvidence?.yearEvolution?.length ? hotspotEvidence.yearEvolution : selected?.evolution ?? []).slice().sort((a, b) => a.year - b.year).slice(-8), [hotspotEvidence, selected]);
 
   useEffect(() => {
+    if (!active) return;
     void onEnsureApp17();
-  }, [app17SessionKey]);
+    // The view stays mounted while hidden. A committed snapshot invalidates its
+    // cached payload without changing the database/project key.
+  }, [active, app17SessionKey, v20Snapshot?.snapshotId]);
 
   useEffect(() => {
     if (!active) setGalaxyFullscreen(false);
@@ -11738,7 +11771,11 @@ function PipelineView({
 }) {
   const [busyStage, setBusyStage] = useState<string>("");
   const [semanticModeling, setSemanticModeling] = useState<SemanticModelingStatus | null>(null);
+  const [modelingPreview, setModelingPreview] = useState<SemanticModelingPreviewSnapshotV1 | null>(null);
+  const [modelingPreviewRecovered, setModelingPreviewRecovered] = useState(false);
   const semanticModelingRequest = useRef(0);
+  const modelingPreviewRef = useRef<SemanticModelingPreviewSnapshotV1 | null>(null);
+  const modelingPreviewTimer = useRef(0);
   const hotspotQuality = useMemo(() => buildHotspotQualitySummary(hotspots), [hotspots]);
   const paperCount = libraryStatus?.paperCount ?? papers.length;
   const modeledHotspotCount = hotspots.filter((hotspot) => (
@@ -11781,6 +11818,71 @@ function PipelineView({
       : currentStepId === "cluster"
         ? clusterState
         : (hasModeledHotspotResult ? "done" : "pending");
+
+  useEffect(() => {
+    if (!isDesktopRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    modelingPreviewRef.current = null;
+    setModelingPreview(null);
+    setModelingPreviewRecovered(false);
+    const publish = (immediate = false) => {
+      if (immediate) {
+        window.clearTimeout(modelingPreviewTimer.current);
+        modelingPreviewTimer.current = 0;
+        setModelingPreview(modelingPreviewRef.current);
+        return;
+      }
+      if (modelingPreviewTimer.current) return;
+      modelingPreviewTimer.current = window.setTimeout(() => {
+        modelingPreviewTimer.current = 0;
+        if (!disposed) setModelingPreview(modelingPreviewRef.current);
+      }, MODELING_PREVIEW_UI_THROTTLE_MS);
+    };
+    const recover = async (markRecovered: boolean) => {
+      const snapshot = await getSemanticModelingPreview(settings.databaseDir, activeProject.id);
+      if (disposed || !snapshot) return;
+      modelingPreviewRef.current = selectNewerModelingPreview(modelingPreviewRef.current, snapshot);
+      setModelingPreviewRecovered(markRecovered && !isTerminalModelingPreview(snapshot));
+      publish(true);
+    };
+    void listenSemanticModelingPreview((event) => {
+      if (disposed || event.projectId !== activeProject.id) return;
+      if (event.kind === "start") {
+        setModelingPreviewRecovered(false);
+        void recover(false).catch(() => undefined);
+        return;
+      }
+      const current = modelingPreviewRef.current;
+      if (needsModelingPreviewRecovery(current, event)) {
+        void recover(true).catch(() => undefined);
+      }
+      if (!current || event.databaseIdentity !== current.databaseIdentity) return;
+      modelingPreviewRef.current = reduceModelingPreview(current, event);
+      publish(event.kind === "commit" || event.kind === "cancelled" || event.kind === "failed");
+    }).then((dispose) => {
+      if (disposed) dispose();
+      else {
+        unlisten = dispose;
+        // Subscribe first so events cannot slip between the initial query and listener.
+        void recover(true).catch(() => undefined);
+      }
+    }).catch(() => undefined);
+    // A lost terminal event has no later sequence to reveal the gap. Query while
+    // running (or awaiting start); terminal previews stop this recovery polling.
+    const recoveryTimer = window.setInterval(() => {
+      if (!disposed && !isTerminalModelingPreview(modelingPreviewRef.current)) {
+        void recover(true).catch(() => undefined);
+      }
+    }, 2000);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      window.clearInterval(recoveryTimer);
+      window.clearTimeout(modelingPreviewTimer.current);
+      modelingPreviewTimer.current = 0;
+    };
+  }, [activeProject.id, settings.databaseDir]);
 
   useEffect(() => {
     if (!isDesktopRuntime() || (clusterState !== "running" && busyStage !== "cluster")) {
@@ -11834,6 +11936,17 @@ function PipelineView({
         return Math.round(ratio * 90);
       })()
     : currentJob?.progress ?? 0;
+  const modelingPreviewStatusLabel = modelingPreview
+    ? ({
+        running: "运行中",
+        paused: "已暂停",
+        committing: "提交中",
+        committed: "已提交",
+        cancelled: "已取消",
+        failed: "失败",
+        interrupted: "已中断",
+      } as Record<string, string>)[modelingPreview.status] ?? modelingPreview.status
+    : "";
 
   useEffect(() => {
     const active = clusterState === "running" || busyStage === "cluster";
@@ -12050,6 +12163,42 @@ function PipelineView({
                     </button>
                   </span>
                 </div>
+              )}
+            </div>
+          )}
+          {modelingPreview && (
+            <div className="mini-card mt-4" data-modeling-preview-protocol={modelingPreview.protocolVersion}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="panel-title">
+                  <Network size={15} />
+                  真实建模预览
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-ink/45">
+                  {modelingPreviewRecovered && <span className="quiet-chip text-cyan">已从后端恢复</span>}
+                  <span>{modelingPreviewStatusLabel}</span>
+                  <span>序列 {modelingPreview.sequence}</span>
+                </div>
+              </div>
+              <div className="mt-3 grid gap-2 text-xs sm:grid-cols-2 xl:grid-cols-4">
+                <div><span className="text-ink/35">阶段</span><div className="mt-1 text-ink/70">{modelingPreview.stage}</div></div>
+                <div><span className="text-ink/35">输入修订</span><div className="mt-1 text-ink/70">{modelingPreview.inputLibraryRevision}</div></div>
+                <div><span className="text-ink/35">Operation</span><div className="mt-1 font-mono text-ink/70">{modelingPreview.operationId.slice(0, 18)}</div></div>
+                <div><span className="text-ink/35">可视实体</span><div className="mt-1 text-ink/70">{modelingPreview.counts.visiblePapers.toLocaleString()} 篇</div></div>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-ink/50">
+                <span>论文 {modelingPreview.counts.paperProcessed.toLocaleString()} / {modelingPreview.counts.paperTotal.toLocaleString()}</span>
+                <span>缓存 {modelingPreview.counts.paperCached.toLocaleString()}</span>
+                <span>推理 {modelingPreview.counts.paperInferred.toLocaleString()}</span>
+                <span>临时热点 {modelingPreview.counts.protoHotspots.toLocaleString()}</span>
+                <span>归属 {modelingPreview.counts.assignments.toLocaleString()}</span>
+                <span>布局 {modelingPreview.counts.layouts.toLocaleString()}</span>
+                <span>Lineage {modelingPreview.counts.lineage.toLocaleString()}</span>
+              </div>
+              {modelingPreview.terminalReason && (
+                <div className="mt-3 text-xs text-danger">{modelingPreview.terminalReason}</div>
+              )}
+              {modelingPreview.snapshotId && (
+                <div className="mt-2 text-xs text-cyan">活动快照：{modelingPreview.snapshotId}</div>
               )}
             </div>
           )}
@@ -13792,7 +13941,7 @@ async function runLoggedWorker(stage: "clean" | "cluster", papers: Paper[], sett
     : JSON.stringify(papers.slice(0, 20), null, 2);
   setBusyStage(stage);
   try {
-    await updatePipelineJob(stage, {
+    const pipelineJob = await updatePipelineJob(stage, {
       projectId: activeProject?.id,
       status: "running",
       databaseKey: settings.databaseDir,
@@ -13836,7 +13985,12 @@ async function runLoggedWorker(stage: "clean" | "cluster", papers: Paper[], sett
       onNotice(result.summary);
     } else {
       const result = activeProject
-        ? await runLibraryClusterWorker(settings.databaseDir, activeProject.id, settings.semanticEmbeddingDevice)
+        ? await runLibraryClusterWorker(
+            settings.databaseDir,
+            activeProject.id,
+            settings.semanticEmbeddingDevice,
+            pipelineJob.id,
+          )
         : await runClusterWorker(papers, settings.workerTempDir);
       if (activeProject && isDesktopRuntime()) {
         const snapshot = await getV20HotspotSnapshot({ databaseDir: settings.databaseDir, projectId: activeProject.id });

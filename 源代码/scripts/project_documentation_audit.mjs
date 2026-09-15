@@ -46,9 +46,9 @@ const readEvidenceJson = (fileName) => {
 };
 
 const expectedUpdateDate = {
-  "PROJECT.md": "2026-09-09",
-  "ROADMAP.md": "2026-09-09",
-  "STATUS.md": "2026-09-09",
+  "PROJECT.md": "2026-09-15",
+  "ROADMAP.md": "2026-09-15",
+  "STATUS.md": "2026-09-15",
   "DEVELOPMENT.md": "2026-09-09",
   "ARCHITECTURE.md": "2026-09-08",
   "DECISIONS.md": "2026-09-08",

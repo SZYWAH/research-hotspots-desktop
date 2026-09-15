@@ -1,4 +1,5 @@
 import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   App17GalaxyPayload,
   App17GalaxySyncResult,
@@ -26,6 +27,11 @@ import type {
   AgentGalaxyFocusIntent,
   ResolvedAgentGalaxyEntity,
 } from "./agentGalaxyFlowContract";
+import {
+  MODELING_PREVIEW_EVENT_NAME,
+  type SemanticModelingPreviewEventV1,
+  type SemanticModelingPreviewSnapshotV1,
+} from "./modelingPreview";
 
 export type DesktopHealthResult = {
   pythonPath: string;
@@ -1360,16 +1366,38 @@ export async function runLibraryClusterWorker(
   databaseDir: string | undefined,
   projectId: string | undefined,
   embeddingDevice: "cpu" | "gpu" = "cpu",
+  operationId?: string,
 ) {
   if (!isDesktopRuntime()) {
     return runBrowserCluster([]);
   }
-  return invoke<ClusterWorkerResult>("cluster_paper_library", { databaseDir, projectId, embeddingDevice });
+  return invoke<ClusterWorkerResult>("cluster_paper_library", {
+    databaseDir,
+    projectId,
+    embeddingDevice,
+    operationId,
+  });
 }
 
 export async function getSemanticModelingStatus(databaseDir?: string, projectId?: string) {
   if (!isDesktopRuntime()) return undefined;
   return invoke<SemanticModelingStatus | null>("get_semantic_modeling_status", { databaseDir, projectId });
+}
+
+export async function getSemanticModelingPreview(databaseDir?: string, projectId?: string) {
+  if (!isDesktopRuntime()) return undefined;
+  return invoke<SemanticModelingPreviewSnapshotV1 | null>("get_semantic_modeling_preview", {
+    databaseDir,
+    projectId,
+  });
+}
+
+export async function listenSemanticModelingPreview(
+  handler: (event: SemanticModelingPreviewEventV1) => void,
+): Promise<UnlistenFn> {
+  return listen<SemanticModelingPreviewEventV1>(MODELING_PREVIEW_EVENT_NAME, ({ payload }) => {
+    handler(payload);
+  });
 }
 
 export async function controlSemanticModeling(

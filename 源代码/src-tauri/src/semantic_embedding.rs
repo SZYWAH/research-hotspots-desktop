@@ -186,7 +186,7 @@ impl SemanticEmbeddingControl {
         self.cancelled.load(Ordering::SeqCst)
     }
 
-    fn wait_for_permission(&self) -> Result<(), String> {
+    pub(crate) fn wait_for_permission(&self) -> Result<(), String> {
         while self.is_paused() {
             if self.is_cancelled() {
                 return Err("SEMANTIC_MODELING_CANCELLED".into());
@@ -210,6 +210,8 @@ pub struct SemanticEmbeddingProgress {
     pub inferred: usize,
     pub provider: Option<String>,
     pub fallback_reason: Option<String>,
+    pub paper_ids: Vec<String>,
+    pub embedding_state: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -450,6 +452,11 @@ pub fn resolve_embedding_records_with_progress(
         .cloned()
         .collect::<Vec<_>>();
     let cached_count = documents.len().saturating_sub(missing.len());
+    let cached_ids = documents
+        .iter()
+        .filter(|document| cached.contains_key(&document.paper_id))
+        .map(|document| document.paper_id.clone())
+        .collect::<Vec<_>>();
     on_progress(SemanticEmbeddingProgress {
         stage: "cache-check".into(),
         processed: cached_count,
@@ -458,6 +465,8 @@ pub fn resolve_embedding_records_with_progress(
         inferred: 0,
         provider: missing.is_empty().then(|| "cache".into()),
         fallback_reason: None,
+        paper_ids: cached_ids,
+        embedding_state: "cached".into(),
     });
     let (provider, fallback_reason) = if missing.is_empty() {
         ("cache".to_string(), None)
@@ -474,6 +483,10 @@ pub fn resolve_embedding_records_with_progress(
                         .into_iter()
                         .map(canonicalize_cached_record)
                         .collect::<Result<Vec<_>, _>>()?;
+                    let paper_ids = records
+                        .iter()
+                        .map(|record| record.paper_id.clone())
+                        .collect::<Vec<_>>();
                     let tx = conn
                         .unchecked_transaction()
                         .map_err(|error| error.to_string())?;
@@ -491,6 +504,8 @@ pub fn resolve_embedding_records_with_progress(
                         inferred,
                         provider: Some(provider.clone()),
                         fallback_reason: fallback_reason.clone(),
+                        paper_ids,
+                        embedding_state: "inferred".into(),
                     });
                 }
                 (provider, fallback_reason)
@@ -500,6 +515,10 @@ pub fn resolve_embedding_records_with_progress(
                     .into_iter()
                     .map(canonicalize_cached_record)
                     .collect::<Result<Vec<_>, _>>()?;
+                let paper_ids = records
+                    .iter()
+                    .map(|record| record.paper_id.clone())
+                    .collect::<Vec<_>>();
                 write_cached_embeddings_autocommit(conn, project_id, &records, now_ms)?;
                 for record in records {
                     cached.insert(record.paper_id.clone(), record);
@@ -512,6 +531,8 @@ pub fn resolve_embedding_records_with_progress(
                     inferred: missing.len(),
                     provider: Some("test-fixture".into()),
                     fallback_reason: Some(error.clone()),
+                    paper_ids,
+                    embedding_state: "inferred".into(),
                 });
                 ("test-fixture".into(), Some(error))
             }
