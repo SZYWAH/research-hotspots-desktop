@@ -1,5 +1,12 @@
 # 科研 Agent 当前状态
 
+## 2026-12-01 Windows x64 Full 已追加到 beta.4
+
+- `PACKAGE / PASS`：从 `v0.22.0-beta.4` 标签 `fdc1bb3570d98759918b5630027b8b4ab1b580cf` 的已验证 Release EXE 单任务完成独立 Full NSIS 打包，包内 EXE 与同页 Lite 逐字节一致。解包逐项核对了 16 个资源；包括历史论文库快照、CPU／DirectML GPU 语义资源以及 OCR，不含用户工作库、PDF、会话或凭据。
+- `SEED / PASS_BOUNDED`：内置 schema 13 快照 `project-default:v20:1784966366263`，SHA-256 `8487d91d31a4175811f55c4934b4fbcef412a1ccf442ddfdefff5101a66ec1a4`。从实际包内数据库走首启后端初始化，工作库为 schema 14，原快照和 25,463 条题录／160 个热点／25,463 条归属不变；现有库防覆盖、错误库拒绝及无残留 `.partial` 校验通过。未重建 V20。
+- `PUBLICATION / PASS`：获准分发的 Full 作为 [beta.4 预发布](https://github.com/SZYWAH/research-hotspots-desktop/releases/tag/v0.22.0-beta.4) 的新增资产。7 个新增文件的远端大小和摘要均与本地一致；公开下载返回 HTTP 200；Lite 与既有资产未替换。Full 为 537,906,132 字节，SHA-256 `1c7b5947ed01cf474897b4ad4d48dff697d39c15ec4bef16b43d20a9f8f2ca9e`，使用独立 `SHA256SUMS_FULL.txt`。
+- `NATIVE / UNVERIFIED`：未执行安装器或另起桌面实例，未变更原配置或正式库。在新机器上的安装、实际窗口首次启动、机构认证及真实问答不以这次测试代替。
+
 ## 2026-12-01 Windows x64 Lite 预发布已交付
 
 - `SOURCE / PASS`：开发分支 `codex/sidera-m2-rag` 的发布源码为 `fdc1bb3570d98759918b5630027b8b4ab1b580cf`，远端 `v0.22.0-beta.4` 注解标签解析至该提交。`main` 未改动。
