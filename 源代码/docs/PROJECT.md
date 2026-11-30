@@ -1,6 +1,6 @@
 # 科研 Agent 项目目标
 
-开发接续入口见 [Sidera 开发交接](./DEVELOPER_HANDOFF.md)。Windows Lite 安装包及其源码提交通过 GitHub Releases 交付，项目进度与历史验收结论继续见 `STATUS.md`。
+开发接续入口见 [Sidera 开发交接](./DEVELOPER_HANDOFF.md)，开发基线为 `codex/sidera-m2-rag`。[v0.22.0-beta.4 Windows x64 Lite 预发布版](https://github.com/SZYWAH/research-hotspots-desktop/releases/tag/v0.22.0-beta.4) 已发布，对应源码以版本标签为准。构建、发布与历史验收结论见 [STATUS.md](./STATUS.md)。
 
 ## 2026-11-02 摘要修正桌面构建通过，准备手动启动后的单次复验
 

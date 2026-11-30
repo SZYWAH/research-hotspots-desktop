@@ -1,5 +1,13 @@
 # 科研 Agent 当前状态
 
+## 2026-12-01 Windows x64 Lite 预发布已交付
+
+- `SOURCE / PASS`：开发分支 `codex/sidera-m2-rag` 的发布源码为 `fdc1bb3570d98759918b5630027b8b4ab1b580cf`，远端 `v0.22.0-beta.4` 注解标签解析至该提交。`main` 未改动。
+- `BUILD / PASS`：干净的短路径隔离副本单任务构建退出 0，用时 1534.17 秒。TypeScript／Vite、Rust 工作区检查、406 项核心测试和全工作区测试目标编译通过。导入只读集成测试使用含合成导入账本的 v14 夹具；不算真实论文库复验。路径过长导致的三项迁移失败在短路径下复测为 38／38 通过；旧失败记录保留。
+- `PACKAGE / PASS`：NSIS、x64 PE、CPU 模型及安装包校验通过。内置 EXE 仅有 Tauri 从 `UNK` 到 `NSS` 的包类型标记差异；其余字节与编译输出一致。不附带论文库、OCR 或 GPU 模型。安装器无代码签名，大小 268,040,042 字节，SHA-256 为 `f0024037a6fe367b37180753776edeeea2a8d4f9f868f46e54b74fc6b79ee285`。
+- `PUBLICATION / PASS`：[GitHub 预发布版](https://github.com/SZYWAH/research-hotspots-desktop/releases/tag/v0.22.0-beta.4) 于北京时间 00:01:54 公开。7 个资产的大小和摘要在发布前与本地逐项比对一致；公开安装包地址返回 HTTP 200。既有 Release 未替换。
+- `NATIVE / UNVERIFIED`：未在本机运行安装程序或做首次启动冒烟，避免触碰已有安装及个人库。未新增真实模型、机构认证、性能或视觉验收，阶段 8／M4 不因此完成。
+
 ## 2026-11-02 桌面构建通过：22.904 秒，新 EXE d81d8b49…
 
 - `BUILD / PASS`：本次明确豁免内存数值停止线，离线、锁定依赖、单任务增量构建退出 0。新 EXE 为 `d81d8b49b4c1c21dd43b58bb1e40d09a927f1dfd9cb29e450abe1c9bd8633a00`，旧资源中止记录不改写。
