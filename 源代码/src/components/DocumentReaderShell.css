@@ -13,6 +13,18 @@
   background: #000;
 }
 
+.document-reader-page__loading {
+  position: absolute;
+  inset: 12px auto auto 12px;
+  z-index: 3;
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: #555;
+  background: rgba(255, 255, 255, 0.94);
+  font-size: 11px;
+  pointer-events: none;
+}
+
 .document-reader-toolbar {
   position: relative;
   z-index: 2;
@@ -303,6 +315,17 @@
   pointer-events: none;
 }
 
+.document-reader-page__highlight-layer {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  pointer-events: none;
+}
+
+.document-reader-page__highlight-layer span {
+  position: absolute;
+}
+
 .document-reader-page__selection-layer span {
   position: absolute;
   border-radius: 1px;
@@ -447,6 +470,17 @@
   cursor: default;
   opacity: 0.42;
 }
+
+.document-reader-shell[data-presentation="agent-tool"] { position: relative; }
+.document-reader-action-feedback { position: absolute; z-index: 3; top: 54px; left: 12px; right: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--document-reader-border); border-radius: 8px; background: #000; color: rgb(var(--color-ink)); font-size: 11px; }
+.document-reader-action-feedback > span { flex: 1 1 180px; }
+.document-reader-action-feedback button { padding: 4px 8px; border: 1px solid var(--document-reader-border); border-radius: 6px; background: #000; color: inherit; font: inherit; }
+.document-reader-reading-actions { position: relative; font-size: 10px; }
+.document-reader-reading-actions summary { display: flex; height: 31px; align-items: center; padding: 0 9px; border-radius: 7px; color: rgb(var(--color-ink) / 0.68); cursor: pointer; white-space: nowrap; }
+.document-reader-reading-actions summary:hover { background: rgb(var(--color-cyan) / 0.09); }
+.document-reader-reading-actions summary:focus-visible { outline: 2px solid rgb(var(--color-cyan) / 0.8); }
+.document-reader-reading-actions > div { position: absolute; top: calc(100% + 6px); right: 0; display: grid; min-width: max-content; padding: 4px; border: 1px solid var(--document-reader-border); border-radius: 9px; background: #000; box-shadow: 0 14px 44px rgba(0, 0, 0, 0.62); }
+.document-reader-shell[data-presentation="agent-tool"] .document-reader-agent-actions { flex-wrap: wrap; }
 
 .document-reader-sheet {
   gap: 13px !important;

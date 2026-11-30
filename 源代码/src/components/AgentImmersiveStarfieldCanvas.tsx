@@ -11,6 +11,8 @@ import {
   type AgentDualFocusRuntimeSnapshot,
 } from "../lib/agentDualFocus";
 import { sampleSideraFocusTimeline } from "../lib/sideraFocus";
+import { createPaperInspectionVisual, createSystemStar } from "./App17GalaxyCanvas";
+import { createAgentCloseupStarController } from "../visuals/galaxyDetails/createAgentCloseupStarController";
 import {
   AGENT_IMMERSIVE_DUST_COUNT,
   AGENT_IMMERSIVE_STAR_RIVER_VERSION,
@@ -708,6 +710,7 @@ uniform float uFocusActive;
 uniform float uFocusAcquisition;
 uniform float uFocusContext;
 uniform float uFocusMaterial;
+uniform float uCloseupOwnerOpacity;
 uniform vec3 uFocusBend;
 uniform sampler2D uPositionTexture;
 
@@ -742,7 +745,8 @@ void main() {
       : immersiveAnalyticPosition(aBasePos, aType, uTime, uSeedPhase);
   float selected = step(0.5, aFocusRole);
   vFocusRole = aFocusRole;
-  vFocusBlend = uFocusMaterial * selected;
+  float pointOwnership = 1.0 - step(2.5, aFocusRole) * uCloseupOwnerOpacity;
+  vFocusBlend = uFocusMaterial * selected * pointOwnership;
   float gatherBlend = uFocusContext * selected;
   vec3 focusOffset = aFocusTarget - aFocusOrigin;
   pos += focusOffset * gatherBlend
@@ -786,7 +790,7 @@ void main() {
     * stableVariation
     * backgroundFloor
     * mix(1.0, roleEnergy, uFocusMaterial * selected)
-    * activeWeight;
+    * activeWeight * pointOwnership;
   vColor = aColor;
   vType = aType;
   vPointSize = cssSize;
@@ -1291,6 +1295,7 @@ function createMaterial(
       uFocusAcquisition: { value: 0 },
       uFocusContext: { value: 0 },
       uFocusMaterial: { value: 0 },
+      uCloseupOwnerOpacity: { value: 0 },
       uFocusBend: { value: new THREE.Vector3() },
     },
   });
@@ -1748,6 +1753,7 @@ export function AgentImmersiveStarfieldCanvas({
       return undefined;
     }
 
+    let disposeCloseup = () => {};
     try {
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x000000);
@@ -1873,6 +1879,13 @@ export function AgentImmersiveStarfieldCanvas({
     }
     if (nebulaRibbon) scene.add(nebulaRibbon.mesh);
     scene.add(corePoints, coronaPoints);
+    const nearStar = createAgentCloseupStarController(renderer, scene, camera, {
+      hotspot: createSystemStar,
+      paper: () => createPaperInspectionVisual("analysis"),
+    });
+    scene.add(nearStar.object);
+    disposeCloseup = () => nearStar.dispose();
+    let refreshCloseupOnResize: (() => void) | null = null;
     host.dataset.flowBackend = backend;
     host.dataset.flowTexture = `${FLOW_TEXTURE_WIDTH}x${FLOW_TEXTURE_HEIGHT}`;
     host.dataset.immersiveStyle = style;
@@ -1889,7 +1902,9 @@ export function AgentImmersiveStarfieldCanvas({
       camera.aspect = width / height;
       camera.updateProjectionMatrix();
       renderer.setSize(width, height, false);
+      refreshCloseupOnResize?.();
       renderer.render(scene, camera);
+      nearStar.renderAfterHost();
     };
     const resizeObserver = new ResizeObserver(resize);
     resizeObserver.observe(host);
@@ -2104,9 +2119,20 @@ export function AgentImmersiveStarfieldCanvas({
       host.dataset.focusDynamicSlot = String(activeFocusDynamicSlot);
     };
 
+    const resetNearStar = (nowMs: number) => {
+      nearStar.clear(nowMs);
+      coreMaterial.uniforms.uCloseupOwnerOpacity.value = 0;
+      coronaMaterial.uniforms.uCloseupOwnerOpacity.value = 0;
+      host.dataset.focusNearVisual = "none";
+      host.dataset.focusNearOwner = "";
+      host.dataset.focusNearAssetStatus = "idle";
+      host.dataset.focusNearPointSuppression = "0";
+      delete host.dataset.focusNearFallback;
+    };
     const updateFocus = (nowMs: number) => {
       const presentation = focusRef.current;
       if (!presentation) {
+        resetNearStar(nowMs);
         if (activeFocusRevision >= 0) {
           clearFocusGeometry();
           activeFocusRevision = -1;
@@ -2313,6 +2339,30 @@ export function AgentImmersiveStarfieldCanvas({
         );
         camera.lookAt(sideSign * 0.8 * cameraBlend, 0, 0);
       }
+      if (explicit && mode !== "signal" && activeFocusTargetIndex >= 0
+        && presentation.scene.sourceSnapshotId === payload.sourceSnapshotId) {
+        camera.updateMatrixWorld(true);
+        const blend = THREE.MathUtils.clamp(sample.materialBlend, 0, 1);
+        const farDiameter = presentation.scene.primary.kind === "hotspot" ? 8.8 : 4.8;
+        const near = nearStar.update({
+          entity: presentation.scene.primary,
+          sourceSnapshotId: payload.sourceSnapshotId,
+          hotspot: payload.hotspots.find((hotspot) => hotspot.id === presentation.scene.primary.entityId),
+          worldPosition: focusDesiredTarget,
+          diameterCssPx: THREE.MathUtils.lerp(farDiameter, presentation.composition?.targetDiameterPx ?? 180, blend),
+          blend, nowMs, timeSeconds: elapsedRef.current,
+          motionStrength: reducedMotion ? 0 : motionScaleRef.current,
+          width: host.clientWidth, height: host.clientHeight, pixelRatio: renderer.getPixelRatio(),
+        });
+        coreMaterial.uniforms.uCloseupOwnerOpacity.value = near.ownerOpacity;
+        coronaMaterial.uniforms.uCloseupOwnerOpacity.value = near.ownerOpacity;
+        host.dataset.focusNearVisual = near.kind;
+        host.dataset.focusNearOwner = near.ownerId;
+        host.dataset.focusNearAssetStatus = near.assetStatus;
+        host.dataset.focusNearPointSuppression = near.ownerOpacity.toFixed(4);
+        if (near.fallbackReason) host.dataset.focusNearFallback = near.fallbackReason;
+        else delete host.dataset.focusNearFallback;
+      } else resetNearStar(nowMs);
       if (nowMs - lastFocusRuntimeMs >= 100) {
         lastFocusRuntimeMs = nowMs;
         onFocusRuntimeRef.current?.({
@@ -2341,6 +2391,7 @@ export function AgentImmersiveStarfieldCanvas({
         });
       }
       if (sample.complete && activeFocusReleasing) {
+        resetNearStar(nowMs);
         completedFocusRevision = presentation.intent.revision;
         clearFocusGeometry();
         activeFocusRevision = -1;
@@ -2389,6 +2440,7 @@ export function AgentImmersiveStarfieldCanvas({
     });
     onMetricsRef.current?.(currentMetrics());
 
+    refreshCloseupOnResize = () => updateFocus(performance.now());
     const updateRenderState = () => {
       coreMaterial.uniforms.uTime.value = elapsedRef.current;
       coronaMaterial.uniforms.uTime.value = elapsedRef.current;
@@ -2409,12 +2461,14 @@ export function AgentImmersiveStarfieldCanvas({
       updateFocus(performance.now());
       updateRenderState();
       renderer.render(scene, camera);
+      nearStar.renderAfterHost();
     };
 
     const renderSceneAndReportReady = (nowMs: number) => {
       updateFocus(nowMs);
       updateRenderState();
       renderer.render(scene, camera);
+      nearStar.renderAfterHost();
       if (!readyReported) {
         readyReported = true;
         onReadyRef.current?.();
@@ -2542,6 +2596,7 @@ export function AgentImmersiveStarfieldCanvas({
       } catch (error) {
         disposed = true;
         cancelAnimationFrame(animationFrame);
+        disposeCloseup();
         onFatalErrorRef.current?.(
           error instanceof Error ? error.message : "沉浸背景动态渲染失败。",
         );
@@ -2561,7 +2616,7 @@ export function AgentImmersiveStarfieldCanvas({
         cancelAnimationFrame(animationFrame);
         onElapsedRef.current?.(elapsedRef.current);
       } else if (reducedMotion) {
-        renderer.render(scene, camera);
+        renderSceneAndReportReady(performance.now());
       } else {
         resume();
       }
@@ -2572,6 +2627,7 @@ export function AgentImmersiveStarfieldCanvas({
       if (fallbackRequested) return;
       fallbackRequested = true;
       cancelAnimationFrame(animationFrame);
+      disposeCloseup();
       onMetricsRef.current?.(currentMetrics());
       onBackendFallbackRef.current?.("webgl-context-lost");
     };
@@ -2591,6 +2647,7 @@ export function AgentImmersiveStarfieldCanvas({
     return () => {
       disposed = true;
       focusRefreshRef.current = null;
+      refreshCloseupOnResize = null;
       cancelAnimationFrame(animationFrame);
       document.removeEventListener("visibilitychange", handleVisibility);
       renderer.domElement.removeEventListener("webglcontextlost", handleContextLost, false);
@@ -2613,6 +2670,7 @@ export function AgentImmersiveStarfieldCanvas({
         // A context-lost renderer may reject readback; elapsed time still persists.
       }
       scene.remove(corePoints, coronaPoints);
+      disposeCloseup();
       if (dustPoints) scene.remove(dustPoints);
       if (nebulaRibbon) scene.remove(nebulaRibbon.mesh);
       coreMaterial.dispose();
@@ -2627,6 +2685,7 @@ export function AgentImmersiveStarfieldCanvas({
       renderer.domElement.remove();
     };
     } catch (error) {
+      disposeCloseup();
       focusRefreshRef.current = null;
       renderer.dispose();
       renderer.domElement.remove();

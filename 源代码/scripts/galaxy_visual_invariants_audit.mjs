@@ -68,17 +68,87 @@ function displayHotspotLayerSource() {
 }
 
 const expected = {
-  createSystemPaperLayer: "2e8ffa4060c803bee5ec4d92852024e487e88721b6813a44df9fe0671c003819",
+  // Synchronized to the pre-8-R0 c19f575 Stage 7 implementation. The R0
+  // bridge must continue to leave the ordinary particle layer untouched.
+  createSystemPaperLayer: "b9af940faef367da7c6648f91bacb48f3101da2052a34d0be32e064a5eb06149",
   createRepresentativeEnergyProfile: "788952322d7bd39a265de1d5b76ec24ebd384e43c64bb5601e9591dca8ec5b05",
   createEnvironmentStarLayer: "adac17bf6579840c85472102b2215a9e348eac86c30d71f0970cb49e679f4f88",
 };
+function legacyEnvironmentSource() {
+  // Strip only the explicit opt-in presentation branches; the original default-branch
+  // hash remains frozen at c19f575, rather than blessing a new legacy hash.
+  return functionSource("createEnvironmentStarLayer")
+    .replace(", deepSpaceReview = false", "")
+    .replace(/    if \(deepSpaceReview\) \{\n      \/\/ A sparse,[\s\S]*?^    \}\n/m, "")
+    .replace("      uDeepSpaceReview: { value: deepSpaceReview ? 1 : 0 },\n", "")
+    .replace("      uniform float uDeepSpaceReview;\n", "")
+    .replace("      uReviewCoreGain: { value: 1 },\n", "")
+    .replace("      uniform float uReviewCoreGain;\n", "")
+    .replace("        vCoreStrength = coreStrength * uReviewCoreGain;", "        vCoreStrength = coreStrength;")
+    .replace(/    setReviewCoreGain: \(gain: number\) => \{\n      material.uniforms.uReviewCoreGain.value = deepSpaceReview \? gain : 1;\n    \},\n/, "")
+    .replace("      uReviewCrispCore: { value: 0 },\n", "")
+    .replaceAll("      varying float vCarrierCss;\n", "")
+    .replace("        vCarrierCss = gl_PointSize / uPixelRatio;\n", "")
+    // Only the fragment shader's added pixel-ratio uniform is removed. The
+    // original vertex uniform and original point-size formula remain hashed.
+    .replace("      uniform float uPixelRatio;\n      uniform float uReviewCrispCore;\n", "")
+    .replace(/      float reviewDisk\(vec2 p, float radius\) \{\n[\s\S]*?^      \}\n/m, "")
+    // Removing the opt-in override leaves the original Gaussian declaration
+    // intact, so changes to its exponent or strength still fail the old hash.
+    .replace(/        if \(uReviewCrispCore > 0\.5\) \{\n[\s\S]*?^        \}\n/m, "")
+    .replace(/    setReviewCrispCore: \(enabled: boolean\) => \{\n      material.uniforms.uReviewCrispCore.value = deepSpaceReview && enabled \? 1 : 0;\n    \},\n/, "")
+    .replace(/        \/\/ Distant world-space sky[\s\S]*?^        \}\n/m, "")
+    .replace(/  if \(deepSpaceReview\) \{\n    object.raycast[\s\S]*?^  \}\n/m, "");
+}
 for (const [name, hash] of Object.entries(expected)) {
-  const actual = createHash("sha256").update(functionSource(name)).digest("hex");
+  const actual = createHash("sha256").update(name === "createEnvironmentStarLayer"
+    ? legacyEnvironmentSource() : functionSource(name)).digest("hex");
   assert.equal(actual, hash, `${name} visual implementation changed`);
 }
+const environmentSource = functionSource("createEnvironmentStarLayer");
+assert(environmentSource.includes("deepSpaceReview = false"), "environment review mode must remain opt-in");
+assert(environmentSource.includes("uReviewCrispCore: { value: 0 }"), "crisp environment cores must start disabled");
+const crispSetter = environmentSource.match(/setReviewCrispCore:\s*\(enabled: boolean\)\s*=>\s*\{\s*material\.uniforms\.uReviewCrispCore\.value\s*=\s*([^;]+);\s*\}/);
+assert(crispSetter, "missing guarded environment crisp-core setter");
+const crispEnabled = new Function("deepSpaceReview", "enabled", `return (${crispSetter[1]});`);
+for (const review of [false, true]) for (const enabled of [false, true]) {
+  assert.equal(crispEnabled(review, enabled), review && enabled ? 1 : 0,
+    "only an explicitly enabled deep-space review may override the legacy Gaussian core");
+}
+// The user authorized reusing the frozen style for exact committed results,
+// not enabling review fixtures, ordinary snapshots or live art animation.
+assert.match(source, /const birthStaticGate = birthResultBrowser \|\| \(import\.meta\.env\.DEV && birthReviewArtDirection\?\.gate === "static-A"\);/,
+  "static presentation requires the committed-result opt-in or a DEV review gate");
+const resultGate = source.match(/const birthResultBrowser = Boolean\(([\s\S]*?)\);/);
+assert(resultGate, "missing exact committed-result gate");
+const resultEnabled = new Function("resultPresentation", "presentationMode", "birthMountMode", "payload", "birthVisualState",
+  `return Boolean(${resultGate[1]});`);
+const resultPayload = { ready: true, snapshotId: "current" };
+const resultVisual = { status: "committed", temporary: false };
+const resultPresentation = { payload: resultPayload, visual: resultVisual, snapshotId: "current" };
+assert.equal(resultEnabled(resultPresentation, "birth-observer", "hydrate-latest", resultPayload, resultVisual), true);
+for (const args of [
+  [undefined, "birth-observer", "hydrate-latest", resultPayload, resultVisual],
+  [resultPresentation, "snapshot", "hydrate-latest", resultPayload, resultVisual],
+  [resultPresentation, "birth-observer", "live-run", resultPayload, resultVisual],
+  [{ ...resultPresentation, snapshotId: "old" }, "birth-observer", "hydrate-latest", resultPayload, resultVisual],
+  [resultPresentation, "birth-observer", "hydrate-latest", { ...resultPayload }, resultVisual],
+  [resultPresentation, "birth-observer", "hydrate-latest", resultPayload, { ...resultVisual }],
+]) assert.equal(resultEnabled(...args), false, "unrelated views cannot acquire result-only styling");
+for (const visual of [{ status: "running", temporary: true }, { status: "failed", temporary: false },
+  { status: "committed", temporary: true }]) {
+  assert.equal(resultEnabled({ ...resultPresentation, visual }, "birth-observer", "hydrate-latest", resultPayload, visual), false);
+}
+const unavailablePayload = { ...resultPayload, ready: false };
+assert.equal(resultEnabled({ ...resultPresentation, payload: unavailablePayload }, "birth-observer", "hydrate-latest",
+  unavailablePayload, resultVisual), false);
+assert(source.includes("createEnvironmentStarLayer(currentPixelRatio, birthStaticGate)"),
+  "environment presentation must derive from the explicit static gate");
 assert.equal(
   createHash("sha256").update(displayHotspotLayerSource().replace(/\s+/g, "")).digest("hex"),
-  "137a04feef10c6f38bc92198e540e65e7ea0721942a1d05f296791a29de9023d",
+  // R2 adds dynamic-birth-only buffer updates plus a restrained normal-blend
+  // proto-star branch while retaining the formal snapshot constants below.
+  "ca2b43fbf3cf910437157c232c58d286e435e1c07e9b80ee9fd05d0ecc4ec94a",
   "createHotspotLayer display implementation changed",
 );
 assert(source.includes("const APP17_SYSTEM_INNER_ORBIT_PERIOD_SECONDS = 90;"));
@@ -88,7 +158,9 @@ assert(source.includes("const APP17_SYSTEM_PAPER_MINIMUM_SIZE = 2.5;"));
 assert(source.includes("const APP17_SYSTEM_PAPER_MAXIMUM_SIZE = 3.9;"));
 assert(source.includes("const APP17_SYSTEM_PAPER_DEPTH_BRIGHTNESS_FLOOR = 0.82;"));
 assert(source.includes("const APP17_SYSTEM_PAPER_DEPTH_SIZE_FLOOR = 0.9;"));
-assert(source.includes("float stableCore = (1.0 - smoothstep(0.12, 0.28, radius)) * vOrdinaryMask;"));
+assert(source.includes("float stableCore = (")
+  && source.includes('${agentTheorySystem ? "0.34" : "0.28"}'),
+"ordinary/agent stable-core radii changed");
 assert(source.includes("const APP17_FAR_ROTATION_RADIANS_PER_SECOND = THREE.MathUtils.degToRad(0.045);"));
 assert(source.includes("resources.representativePapers.forEach((paper) => {"));
 assert(source.includes("uOverviewFarBlend"), "theory overview distance LOD is missing");
@@ -115,7 +187,9 @@ assert(
   "display hotspot retreat behavior changed",
 );
 assert(
-  /kind === "app15" \? "[^"]+" : "0\.32, 0\.76"/.test(hotspotMaterialSource),
+  hotspotMaterialSource.includes('? "0.80, 1.0"')
+    && hotspotMaterialSource.includes(': "0.76, 1.0"')
+    && hotspotMaterialSource.includes(': "0.32, 0.76"'),
   "display selected hotspot handoff changed",
 );
 assert(

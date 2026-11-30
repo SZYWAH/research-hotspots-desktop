@@ -44,10 +44,16 @@ use research_hotspots_core::research_search::{
 };
 use research_hotspots_core::whu_structured_discovery::{
     classify_whu_structured_page_advance, parse_whu_structured_discovery_page,
+    supplement_whu_structured_navigation,
+    whu_structured_request_is_current, whu_structured_request_key,
     WhuStructuredDiscoveryPage, WhuStructuredPageAdvance, DOM_FALLBACK_USED,
     STRUCTURED_PAGINATION_CONTROL_MISSING, STRUCTURED_PAGINATION_METADATA_MISSING,
     STRUCTURED_PAGINATION_REGRESSED, STRUCTURED_PAGINATION_STALLED, STRUCTURED_ROUTE_UNAVAILABLE,
     WHU_STRUCTURED_CONNECTOR_VERSION, WHU_STRUCTURED_PRIMO_SCHEMA_SHA256,
+};
+use research_hotspots_core::whu_record_navigation::{
+    validate_whu_record_reading_url, whu_navigation_generation_is_current,
+    WhuNavigationGeneration, WhuNavigationObservation,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -102,8 +108,16 @@ pub struct SideraInstitutionRuntimeState {
 
 #[derive(Default)]
 struct SideraInstitutionRuntimeInner {
+    // Retained through async cleanup, even after a user-visible cancellation.
+    search_worker_task: Option<String>,
+    agent_owner: Option<research_hotspots_core::institution_agent::InstitutionTaskOwner>,
+    agent_saved_workbench: Option<(ResearchSearchOrchestrator, HashMap<String, String>, HashMap<String, String>)>,
+    agent_snapshots: HashMap<String, (research_hotspots_core::institution_agent::InstitutionTaskOwner, research_hotspots_core::institution_agent::FrozenInstitutionSearch)>,
     session: SideraInstitutionSessionState,
     connection: InstitutionAuthCoordinator,
+    research_database_auth: Option<ResearchDatabaseAuthBinding>,
+    shared_parent_load_sequence: u64,
+    result_parent_load_sequence: u64,
     connection_auth_popup_token: Option<InstitutionConnectionToken>,
     explicit_login_required_transaction_id: Option<String>,
     search: SideraInstitutionSearchSnapshot,
@@ -201,6 +215,15 @@ struct StructuredProtocolRequestContext {
     epoch: u64,
     task_sequence: u64,
     webview_generation: u64,
+    window_label: String,
+    pagination_step: u64,
+}
+
+#[derive(Clone)]
+struct ResearchDatabaseAuthBinding {
+    task_id: String,
+    token: InstitutionConnectionToken,
+    parent_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -209,6 +232,8 @@ struct StructuredAcademicTransportState {
     accepted_page_identities: BTreeSet<String>,
     failure_code: Option<String>,
     pending_pagination: Option<StructuredPaginationExpectation>,
+    pagination_step: u64,
+    last_page_number: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -222,6 +247,15 @@ struct StructuredPaginationExpectation {
 }
 
 impl AcademicResultWebviewBinding {
+    fn navigation_generation(&self) -> WhuNavigationGeneration {
+        WhuNavigationGeneration {
+            task_id: self.task_id.clone(),
+            epoch: self.epoch,
+            task_sequence: self.task_sequence,
+            webview_generation: self.webview_generation,
+        }
+    }
+
     fn is_current_for(&self, guard: &SideraInstitutionRuntimeInner, task_id: &str) -> bool {
         guard.active_task_id.as_deref() == Some(task_id)
             && guard.search.task_id.as_deref() == Some(task_id)
@@ -545,6 +579,12 @@ pub(crate) struct ResearchSearchSnapshotInput {
 pub(crate) struct ResearchResultOpenInput {
     candidate_id: String,
     #[serde(default)]
+    search_id: Option<String>,
+    #[serde(default)]
+    owner: Option<crate::sidera_conversations::ConversationIdInput>,
+    #[serde(default)]
+    evidence_id: Option<String>,
+    #[serde(default)]
     target: Option<String>,
     #[serde(default = "default_open_mode")]
     mode: String,
@@ -559,6 +599,12 @@ pub(crate) struct ResearchImportReviewCreateInput {
     generation: u64,
     connector_version: String,
     candidate_ids: Vec<String>,
+    #[serde(default)]
+    require_isolated_library: bool,
+    #[serde(default)]
+    owner: Option<crate::sidera_conversations::ConversationIdInput>,
+    #[serde(default)]
+    evidence_id: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -2719,6 +2765,41 @@ async fn verify_connection_before_close(
     webview: Webview,
     token: InstitutionConnectionToken,
 ) {
+    let require_parent = inner.lock().unwrap_or_else(|p| p.into_inner())
+        .research_database_auth.as_ref().is_some_and(|b| b.token == token);
+    if require_parent {
+        // User-close and automatic login observation share the same owned
+        // handoff. The 4s close-inspection budget must not cancel its 30s parent
+        // navigation, nor inspect the old hidden login DOM as fresh proof.
+        let budget = Duration::from_millis(INSTITUTION_CONNECTION_CLOSE_VERIFY_BUDGET_MS);
+        let observed = tokio::time::timeout(budget, async {
+            let mut observed = InstitutionConnectionInspectionEvidence::unknown(
+                SideraInstitutionConnectionVerificationSurface::AuthWindow, "NOT_OBSERVED");
+            for attempt in 0..connection_close_current_attempts(token.goal) {
+                if !inner.lock().unwrap_or_else(|p| p.into_inner()).connection.is_active(&token) { return observed; }
+                observed = inspect_connection_surface(&webview, token.goal,
+                    SideraInstitutionConnectionVerificationSurface::AuthWindow, CONNECTION_CLOSE_EVAL_SLICE).await;
+                record_connection_verification_event(&inner, &token,
+                    SideraInstitutionConnectionVerificationStage::CloseCurrent, &observed, attempt + 1, 0);
+                if matches!(observed.verdict, InstitutionConnectionInspection::Ready | InstitutionConnectionInspection::Failed) { break; }
+                tokio::time::sleep(Duration::from_millis(180)).await;
+            }
+            observed
+        }).await.unwrap_or_else(|_| InstitutionConnectionInspectionEvidence::unknown(
+            SideraInstitutionConnectionVerificationSurface::AuthWindow, "DEADLINE"));
+        if observed.verdict == InstitutionConnectionInspection::Ready {
+            complete_research_database_auth(app, inner, token, webview.url().ok()).await;
+        } else {
+            let failed = observed.verdict == InstitutionConnectionInspection::Failed;
+            finalize_connection_window(&app, &inner, &token,
+                if failed { InstitutionConnectionTerminal::Failed } else { InstitutionConnectionTerminal::Cancelled },
+                if failed { "SIDERA_INSTITUTION_CONNECTION_VERIFY_FAILED" } else { "SIDERA_INSTITUTION_CONNECTION_CANCELLED" },
+                if failed { "官方认证页面返回服务异常；当前问题结束，已有登录与摘要保留。" }
+                else { "认证窗口已关闭，本次未能确认登录完成；当前问题结束，已有登录与摘要保留。" },
+                observed.current_host, true);
+        }
+        return;
+    }
     let budget = Duration::from_millis(INSTITUTION_CONNECTION_CLOSE_VERIFY_BUDGET_MS);
     let started_at = tokio::time::Instant::now();
     let verification_result = tokio::time::timeout(budget, async {
@@ -2746,6 +2827,10 @@ async fn verify_connection_before_close(
                 connection_verification_elapsed_ms(&started_at),
             );
             match observed.verdict {
+                InstitutionConnectionInspection::Ready if require_parent => {
+                    current = observed;
+                    break;
+                }
                 InstitutionConnectionInspection::Ready
                 | InstitutionConnectionInspection::Failed => return observed,
                 InstitutionConnectionInspection::LoginRequired => {
@@ -2807,7 +2892,7 @@ async fn verify_connection_before_close(
                         0,
                         connection_verification_elapsed_ms(&started_at),
                     );
-                    return current;
+                    return if require_parent { navigate_failed } else { current };
                 }
                 webview.clone()
             }
@@ -2825,7 +2910,7 @@ async fn verify_connection_before_close(
                         0,
                         connection_verification_elapsed_ms(&started_at),
                     );
-                    return current;
+                    return if require_parent { missing } else { current };
                 };
                 if parent.reload().is_err() {
                     let reload_failed = InstitutionConnectionInspectionEvidence::unknown(
@@ -2840,7 +2925,7 @@ async fn verify_connection_before_close(
                         0,
                         connection_verification_elapsed_ms(&started_at),
                     );
-                    return current;
+                    return if require_parent { reload_failed } else { current };
                 }
                 parent
             }
@@ -2887,6 +2972,7 @@ async fn verify_connection_before_close(
                 }
             }
         }
+        if require_parent { return parent_observation; }
         let resolved =
             resolve_connection_close_inspection(current.verdict, parent_observation.verdict);
         if parent_observation.verdict == resolved {
@@ -2976,6 +3062,124 @@ async fn verify_connection_before_close(
     }
 }
 
+async fn complete_research_database_auth(
+    app: AppHandle,
+    inner: Arc<Mutex<SideraInstitutionRuntimeInner>>,
+    token: InstitutionConnectionToken,
+    verified_landing: Option<Url>,
+) {
+    use research_hotspots_core::institution_agent::{institution_database_parent_target,
+        institution_parent_refresh_claimable, institution_parent_decision, institution_auth_terminal_error,
+        InstitutionParentDecision as Decision, InstitutionParentProof as Proof};
+    let (task_id, parent_generation, before_load) = {
+        let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(binding) = guard.research_database_auth.as_ref().filter(|b| b.token == token) else { return; };
+        let task_id = binding.task_id.clone();
+        let parent_generation = binding.parent_generation;
+        if !institution_parent_refresh_claimable(&token, guard.connection.current_token().as_ref(),
+                guard.connection.current().map(|c| c.phase), research_run_is_active_locked(&guard, &task_id))
+            || !advance_connection_locked(&mut guard, &token,
+                SideraInstitutionConnectionPhase::RefreshingParent,
+                "SIDERA_INSTITUTION_CONNECTION_REFRESHING_PARENT",
+                "登录已确认，正在复查当前问题的机构检索页面；无需重新发送。") { return; }
+        // The old hidden SSO navigation no longer owns auth-state mutation.
+        clear_matching_pending_initial_navigation_locked(&mut guard, &token);
+        (task_id, parent_generation, guard.shared_parent_load_sequence)
+    };
+    mark_research_status(&app, &inner, &task_id, ResearchSearchStatus::AwaitingUserAuth,
+        "SIDERA_RESEARCH_AUTH_REFRESHING_PARENT", "登录已确认，正在复查机构页面并继续原问题；无需重新发送。");
+    let deadline = tokio::time::Instant::now() + INSTITUTION_RESTORE_TOTAL_TIMEOUT;
+    let fail = |code: &'static str| {
+        let current = {
+            let guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.connection.is_active(&token) && research_run_is_active_locked(&guard, &task_id)
+                && guard.research_database_auth.as_ref().is_some_and(|b| b.token == token && b.task_id == task_id)
+        };
+        if !current { return; }
+        let (code, message) = institution_auth_terminal_error(false, code);
+        finalize_connection_window(&app, &inner, &token, InstitutionConnectionTerminal::Failed,
+            code, message, None, true);
+    };
+    let Some(parent_generation) = parent_generation else { fail("SIDERA_INSTITUTION_AUTH_PARENT_MISSING"); return; };
+    if inner.lock().unwrap_or_else(|p| p.into_inner()).webview_generation != parent_generation {
+        fail("SIDERA_INSTITUTION_AUTH_PARENT_REPLACED"); return;
+    }
+    let target = verified_landing.as_ref().ok_or("SIDERA_INSTITUTION_AUTH_HANDOFF_TARGET_UNAVAILABLE")
+        .and_then(|url| institution_database_parent_target(url.as_str()))
+        .and_then(|url| Url::parse(&url).map_err(|_| "SIDERA_INSTITUTION_AUTH_HANDOFF_TARGET_UNAVAILABLE"));
+    let target = match target { Ok(target) => target, Err(code) => { fail(code); return; } };
+    let state = {
+        let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !research_run_is_active_locked(&guard, &task_id) || !guard.connection.remember_ready_proof(&token) { return; }
+        set_auth_state_locked(&mut guard, SideraInstitutionAuthKind::DatabaseSso,
+            SideraInstitutionAuthStatus::Ready, "SIDERA_INSTITUTION_DATABASE_AUTH_READY",
+            "官方页面已确认数据库登录；当前问题仍等待绑定检索页核对。",
+            target.host_str().map(str::to_string));
+        guard.session.clone()
+    };
+    emit_session(&app, &state);
+    let Some(parent) = app.get_webview(INSTITUTION_WEBVIEW_LABEL) else { fail("SIDERA_INSTITUTION_AUTH_PARENT_MISSING"); return; };
+    if parent.navigate(target).is_err() { fail("SIDERA_INSTITUTION_AUTH_PARENT_NAVIGATE_FAILED"); return; }
+    {
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let decision = {
+                let guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+                institution_parent_decision(parent_generation, guard.webview_generation,
+                    before_load, guard.shared_parent_load_sequence,
+                    guard.connection.is_active(&token)
+                        && guard.research_database_auth.as_ref().is_some_and(|b| b.token == token && b.task_id == task_id)
+                        && research_run_is_active_locked(&guard, &task_id), remaining.is_zero(), Proof::Ready)
+            };
+            match decision {
+                Decision::Stale => { fail("SIDERA_INSTITUTION_AUTH_PARENT_REPLACED"); return; }
+                Decision::LoadTimeout => { fail("SIDERA_INSTITUTION_AUTH_PARENT_LOAD_TIMEOUT"); return; }
+                Decision::VerificationTimeout => { fail("SIDERA_INSTITUTION_AUTH_PARENT_VERIFY_TIMEOUT"); return; }
+                Decision::Waiting => { tokio::time::sleep(remaining.min(Duration::from_millis(250))).await; continue; }
+                _ => {}
+            }
+            let observed = inspect_connection_surface(&parent, token.goal,
+                SideraInstitutionConnectionVerificationSurface::Parent,
+                remaining.min(Duration::from_millis(800))).await;
+            let proof = match observed.verdict {
+                InstitutionConnectionInspection::Ready => Proof::Ready,
+                InstitutionConnectionInspection::Failed => Proof::ServiceError,
+                InstitutionConnectionInspection::LoginRequired => Proof::LoginRequired,
+                _ => Proof::Unknown,
+            };
+            let decision = {
+                let guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+                institution_parent_decision(parent_generation, guard.webview_generation,
+                    before_load, guard.shared_parent_load_sequence,
+                    guard.connection.is_active(&token)
+                        && guard.research_database_auth.as_ref().is_some_and(|b| b.token == token && b.task_id == task_id)
+                        && research_run_is_active_locked(&guard, &task_id),
+                    tokio::time::Instant::now() >= deadline, proof)
+            };
+            record_connection_verification_event(&inner, &token,
+                SideraInstitutionConnectionVerificationStage::CloseParent, &observed, 0,
+                INSTITUTION_RESTORE_TOTAL_TIMEOUT.saturating_sub(remaining).as_millis() as u64);
+            match decision {
+                Decision::Ready => {
+                    finalize_connection_window(&app, &inner, &token, InstitutionConnectionTerminal::Ready,
+                        "SIDERA_INSTITUTION_CONNECTION_READY", "登录与父检索页均已确认，继续原问题。", observed.current_host, true);
+                    return;
+                }
+                Decision::ServiceError => {
+                    finalize_connection_window(&app, &inner, &token, InstitutionConnectionTerminal::Failed,
+                        "SIDERA_INSTITUTION_AUTH_PARENT_FAILED", "登录后的父检索页返回服务错误；当前问题已结束，不会自动重问。", observed.current_host, true);
+                    return;
+                }
+                Decision::Stale => { fail("SIDERA_INSTITUTION_AUTH_PARENT_REPLACED"); return; }
+                Decision::LoadTimeout => { fail("SIDERA_INSTITUTION_AUTH_PARENT_LOAD_TIMEOUT"); return; }
+                Decision::VerificationTimeout => { fail("SIDERA_INSTITUTION_AUTH_PARENT_VERIFY_TIMEOUT"); return; }
+                _ => {}
+            }
+            tokio::time::sleep(deadline.saturating_duration_since(tokio::time::Instant::now()).min(Duration::from_millis(250))).await;
+        }
+    }
+}
+
 fn schedule_connection_page_observation(
     app: AppHandle,
     inner: Arc<Mutex<SideraInstitutionRuntimeInner>>,
@@ -2983,6 +3187,12 @@ fn schedule_connection_page_observation(
     token: InstitutionConnectionToken,
     surface: SideraInstitutionConnectionVerificationSurface,
 ) {
+    // A hidden parent's older login state is not proof for a new Agent question.
+    // Its fresh verification is owned by complete_research_database_auth.
+    if surface == SideraInstitutionConnectionVerificationSurface::Parent {
+        let guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.research_database_auth.as_ref().is_some_and(|b| b.token == token) { return; }
+    }
     tauri::async_runtime::spawn(async move {
         let started_at = tokio::time::Instant::now();
         let mut observed =
@@ -3039,6 +3249,12 @@ fn schedule_connection_page_observation(
         }
         match observed.verdict {
             InstitutionConnectionInspection::Ready => {
+                let owned = inner.lock().unwrap_or_else(|p| p.into_inner())
+                    .research_database_auth.as_ref().is_some_and(|b| b.token == token);
+                if owned {
+                    complete_research_database_auth(app, inner, token, webview.url().ok()).await;
+                    return;
+                }
                 let accepts_observation = {
                     let guard = inner
                         .lock()
@@ -3351,13 +3567,14 @@ fn create_connection_window(
         let _ = stale.close();
     }
     let main_host = resolve_main_window_host(app).map_err(|code| code.to_string())?;
-    let data_directory = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|_| "SIDERA_INSTITUTION_DATA_DIRECTORY_UNAVAILABLE".to_string())?
-        .join(INSTITUTION_DATA_DIRECTORY);
-    fs::create_dir_all(&data_directory)
-        .map_err(|_| "SIDERA_INSTITUTION_DATA_DIRECTORY_CREATE_FAILED".to_string())?;
+    let (width, height) = main_host.window().current_monitor().ok().flatten()
+        .map(|monitor| {
+            let scale = monitor.scale_factor();
+            let work = monitor.work_area().size;
+            research_hotspots_core::institution_agent::institution_auth_window_size(
+                work.width as f64 / scale, work.height as f64 / scale)
+        }).unwrap_or((960.0, 720.0));
+    let data_directory = crate::sidera_institution_browser::shared_data_directory(app)?;
 
     let page_app = app.clone();
     let page_inner = inner.clone();
@@ -3379,8 +3596,10 @@ fn create_connection_window(
     )
     .data_directory(data_directory)
     .title(title)
-    .inner_size(960.0, 720.0)
-    .min_inner_size(720.0, 560.0)
+    .inner_size(width, height)
+    .min_inner_size(720.0_f64.min(width), 560.0_f64.min(height))
+    .maximized(false)
+    .fullscreen(false)
     .center()
     .resizable(true)
     .decorations(true)
@@ -3940,7 +4159,7 @@ async fn configure_webview_platform(
                             .is_ok();
                     if success {
                         if let Ok(subscriptions) =
-                            configure_protocol_capture(&core, protocol_inner.clone())
+                            configure_protocol_capture(&core, protocol_inner.clone(), protocol_webview_label.clone())
                         {
                             crate::sidera_institution_protocol::retain_protocol_subscriptions(
                                 protocol_webview_label,
@@ -3977,7 +4196,7 @@ async fn configure_protocol_capture_only(
                     .controller()
                     .CoreWebView2()
                     .ok()
-                    .and_then(|core| configure_protocol_capture(&core, inner).ok());
+                    .and_then(|core| configure_protocol_capture(&core, inner, label.clone()).ok());
                 if let Some(subscriptions) = configured {
                     crate::sidera_institution_protocol::retain_protocol_subscriptions(
                         label,
@@ -4058,6 +4277,7 @@ fn remember_structured_request(
     guard: &mut SideraInstitutionRuntimeInner,
     request_key: [u8; 32],
     request: &crate::sidera_institution_protocol::RedactedProtocolRequest,
+    window_label: &str,
 ) -> bool {
     use crate::sidera_institution_protocol::ProtocolResourceKind;
     if !matches!(
@@ -4072,7 +4292,7 @@ fn remember_structured_request(
     let Some(run) = guard.legacy_academic_transport.as_ref() else {
         return false;
     };
-    if binding.task_id != run.token.task_id || !binding.is_current_for(guard, &run.token.task_id) {
+    if binding.label != window_label || binding.task_id != run.token.task_id || !binding.is_current_for(guard, &run.token.task_id) {
         return false;
     }
     let context = StructuredProtocolRequestContext {
@@ -4081,6 +4301,8 @@ fn remember_structured_request(
         epoch: binding.epoch,
         task_sequence: binding.task_sequence,
         webview_generation: binding.webview_generation,
+        window_label: window_label.to_string(),
+        pagination_step: run.structured.pagination_step,
     };
     if !WHU_STRUCTURED_ROUTE_WHITELIST.iter().any(|entry| {
         request.https_host == entry.host
@@ -4124,6 +4346,8 @@ fn accept_structured_response(
                 && binding.epoch == context.epoch
                 && binding.task_sequence == context.task_sequence
                 && binding.webview_generation == context.webview_generation
+                && whu_structured_request_is_current(&context.window_label, context.pagination_step,
+                    &binding.label, guard.legacy_academic_transport.as_ref().map_or(0, |r| r.structured.pagination_step))
                 && binding.is_current_for(guard, &context.task_id)
         })
         && guard.legacy_academic_transport.as_ref().is_some_and(|run| {
@@ -4153,6 +4377,7 @@ fn accept_structured_response(
                 run.structured.failure_code = Some(STRUCTURED_ROUTE_UNAVAILABLE.to_string());
                 return;
             }
+            let mut accepted_page_number = page.page_number;
             if let Some(expectation) = run.structured.pending_pagination.as_ref() {
                 let expectation_is_current = expectation.task_id == context.task_id
                     && expectation.epoch == context.epoch
@@ -4170,7 +4395,9 @@ fn accept_structured_response(
                     WhuStructuredPageAdvance::Advanced
                         if facet_matches
                             && (!page.page_number_observed
-                                || page.page_number == Some(expectation.expected_page_number)) => {}
+                                || page.page_number == Some(expectation.expected_page_number)) => {
+                            accepted_page_number = Some(expectation.expected_page_number);
+                        }
                     WhuStructuredPageAdvance::Duplicate => {
                         // The official page can repeat its current XHR while the
                         // click is being dispatched. Keep waiting for the exact
@@ -4197,6 +4424,7 @@ fn accept_structured_response(
                 .insert(page.page_identity.clone())
             {
                 run.structured.pages.push(page);
+                run.structured.last_page_number = accepted_page_number;
                 run.structured.pending_pagination = None;
             }
         }
@@ -4230,6 +4458,8 @@ fn fail_structured_response(
                 && binding.epoch == context.epoch
                 && binding.task_sequence == context.task_sequence
                 && binding.webview_generation == context.webview_generation
+                && whu_structured_request_is_current(&context.window_label, context.pagination_step,
+                    &binding.label, guard.legacy_academic_transport.as_ref().map_or(0, |r| r.structured.pagination_step))
                 && binding.is_current_for(guard, &context.task_id)
         })
         && guard.legacy_academic_transport.as_ref().is_some_and(|run| {
@@ -4249,6 +4479,7 @@ fn fail_structured_response(
 unsafe fn configure_protocol_capture(
     core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
     inner: Arc<Mutex<SideraInstitutionRuntimeInner>>,
+    window_label: String,
 ) -> Result<
     Vec<crate::sidera_institution_protocol::WebView2ProtocolSubscription>,
     crate::sidera_institution_protocol::InstitutionProtocolError,
@@ -4262,6 +4493,7 @@ unsafe fn configure_protocol_capture(
     enable_network(core, |_| {})?;
 
     let request_inner = inner.clone();
+    let request_window = window_label.clone();
     let request_subscription = crate::sidera_institution_protocol::subscribe_network_event(
         core,
         WebView2NetworkEvent::RequestWillBeSent,
@@ -4276,9 +4508,9 @@ unsafe fn configure_protocol_capture(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let remembered = if let RedactedProtocolEvent::Request(request) = captured.redacted() {
                 let remembered =
-                    remember_structured_request(&mut guard, captured.request_key(), request);
+                    remember_structured_request(&mut guard, whu_structured_request_key(&request_window, captured.request_key()), request, &request_window);
                 if remembered {
-                    trace_r6_protocol_signature(captured.request_key(), captured.redacted());
+                    trace_r6_protocol_signature(whu_structured_request_key(&request_window, captured.request_key()), captured.redacted());
                 }
                 remembered
             } else {
@@ -4291,6 +4523,7 @@ unsafe fn configure_protocol_capture(
     )?;
 
     let response_inner = inner.clone();
+    let response_window = window_label.clone();
     let response_subscription = crate::sidera_institution_protocol::subscribe_network_event(
         core,
         WebView2NetworkEvent::ResponseReceived,
@@ -4300,7 +4533,7 @@ unsafe fn configure_protocol_capture(
             else {
                 return;
             };
-            let request_key = captured.request_key();
+            let request_key = whu_structured_request_key(&response_window, captured.request_key());
             let redacted = captured.redacted().clone();
             let wants_schema = match &redacted {
                 RedactedProtocolEvent::Response(response) => {
@@ -4338,7 +4571,7 @@ unsafe fn configure_protocol_capture(
             let Ok(captured) = capture_devtools_request_id(raw) else {
                 return;
             };
-            let request_key = captured.request_key();
+            let request_key = whu_structured_request_key(&window_label, captured.request_key());
             let mut redacted = {
                 let mut guard = loading_inner
                     .lock()
@@ -5052,17 +5285,12 @@ fn finish_discovery_auth_parent_sync_failed(
         }
         guard.academic_discovery_auth = None;
         guard.session.discovery_auth_window_visible = false;
-        if resume.is_none() {
-            set_discovery_auth_state_locked(
-                &mut guard,
-                SideraInstitutionAuthStatus::Ready,
-                "SIDERA_INSTITUTION_DISCOVERY_AUTH_RESUME_FAILED",
-                message,
-                None,
-            );
-        }
+        finalize_connection_locked(&mut guard, &expected.connection_token,
+            InstitutionConnectionTerminal::Failed, "SIDERA_INSTITUTION_DISCOVERY_AUTH_RESUME_FAILED", message, None);
         guard.session.clone()
     };
+    if let Some(window) = app.get_webview_window(INSTITUTION_DISCOVERY_AUTH_WINDOW_LABEL) { let _ = window.close(); }
+    let _ = restore_main_window(app);
     emit_session(app, &session);
     if let Some(resume) = resume {
         finish_search_error(
@@ -5080,7 +5308,7 @@ async fn complete_discovery_auth(
     inner: Arc<Mutex<SideraInstitutionRuntimeInner>>,
     expected: AcademicDiscoveryAuthBinding,
 ) {
-    let (session, search, resume, research_state) = {
+    let (session, search, resume, research_state, before_load) = {
         let mut guard = inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -5099,16 +5327,13 @@ async fn complete_discovery_auth(
         if let Some(binding) = guard.academic_discovery_auth.as_mut() {
             binding.closing = true;
         }
-        guard.session.discovery_auth_window_visible = false;
-        if finalize_connection_locked(
+        if !advance_connection_locked(
             &mut guard,
             &expected.connection_token,
-            InstitutionConnectionTerminal::Ready,
-            "SIDERA_INSTITUTION_DISCOVERY_AUTH_READY",
-            "统一发现机构全文身份已确认，正在回写并复查父结果页。",
-            None,
+            SideraInstitutionConnectionPhase::RefreshingParent,
+            "SIDERA_INSTITUTION_DISCOVERY_AUTH_RESUMING",
+            "统一发现认证已确认，正在复查父结果页；保持同一问题，不需重新发送。",
         )
-        .is_none()
         {
             return;
         }
@@ -5132,7 +5357,7 @@ async fn complete_discovery_auth(
                 SideraResearchSearchAuthPhase::RefreshingParent,
             )
         });
-        (guard.session.clone(), search, resume, research_state)
+        (guard.session.clone(), search, resume, research_state, guard.result_parent_load_sequence)
     };
     emit_session(&app, &session);
     if let Some(search) = search {
@@ -5141,11 +5366,6 @@ async fn complete_discovery_auth(
     if let Some(research_state) = research_state {
         emit_research_search(&app, &research_state);
     }
-    if let Some(window) = app.get_webview_window(INSTITUTION_DISCOVERY_AUTH_WINDOW_LABEL) {
-        let _ = window.close();
-    }
-    let _ = restore_main_window(&app);
-
     let Some(parent) = app.get_webview(&expected.parent_label) else {
         finish_discovery_auth_parent_sync_failed(
             &app,
@@ -5167,21 +5387,26 @@ async fn complete_discovery_auth(
         return;
     }
 
-    for _ in 0..60_u8 {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let current = {
+    let parent_deadline = tokio::time::Instant::now() + INSTITUTION_RESTORE_TOTAL_TIMEOUT;
+    while tokio::time::Instant::now() < parent_deadline {
+        tokio::time::sleep(parent_deadline.saturating_duration_since(tokio::time::Instant::now()).min(Duration::from_millis(500))).await;
+        let (current, loaded) = {
             let guard = inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            discovery_auth_binding_is_current(&guard, &expected)
+            (discovery_auth_binding_is_current(&guard, &expected)
                 && resume
                     .as_ref()
-                    .is_none_or(|resume| discovery_resume_is_current(&guard, resume))
+                    .is_none_or(|resume| discovery_resume_is_current(&guard, resume)),
+                research_hotspots_core::institution_agent::institution_parent_refresh_complete(
+                    expected.webview_generation, guard.webview_generation, before_load, guard.result_parent_load_sequence))
         };
         if !current {
             return;
         }
-        let Ok(page) = inspect_academic_page(&parent).await else {
+        if !loaded { continue; }
+        let Ok(Ok(page)) = tokio::time::timeout(
+            parent_deadline.saturating_duration_since(tokio::time::Instant::now()), inspect_academic_page(&parent)).await else {
             continue;
         };
         if !matches!(
@@ -5201,6 +5426,9 @@ async fn complete_discovery_auth(
             {
                 return;
             }
+            if finalize_connection_locked(&mut guard, &expected.connection_token,
+                InstitutionConnectionTerminal::Ready, "SIDERA_INSTITUTION_DISCOVERY_AUTH_READY",
+                "统一发现认证与父检索页均已确认，继续同一问题。", None).is_none() { return; }
             let resuming_research = resume.as_ref().and_then(|resume| {
                 mark_research_auth_phase_locked(
                     &mut guard,
@@ -5209,6 +5437,7 @@ async fn complete_discovery_auth(
                 )
             });
             guard.academic_discovery_auth = None;
+            guard.session.discovery_auth_window_visible = false;
             let host = Url::parse(&page.url)
                 .ok()
                 .and_then(|url| url.host_str().map(str::to_string));
@@ -5225,6 +5454,8 @@ async fn complete_discovery_auth(
         if let Some(resumed_research) = resumed_research {
             emit_research_search(&app, &resumed_research);
         }
+        if let Some(window) = app.get_webview_window(INSTITUTION_DISCOVERY_AUTH_WINDOW_LABEL) { let _ = window.close(); }
+        let _ = restore_main_window(&app);
         if let Some(resume) = resume.as_ref() {
             let (stage, message) = match resume.phase {
                 SideraInstitutionSearchStage::FacetProcessing => (
@@ -6133,15 +6364,11 @@ fn create_academic_result_webview(
                     || guard.active_task_id.as_deref() != Some(page_task_id.as_str())
                 {
                     false
-                } else if let Some(binding) = guard.academic_result_webview.as_mut() {
-                    if binding.ready {
-                        false
-                    } else {
-                        binding.ready = true;
-                        true
-                    }
                 } else {
-                    false
+                    guard.result_parent_load_sequence = guard.result_parent_load_sequence.saturating_add(1);
+                    if let Some(binding) = guard.academic_result_webview.as_mut() {
+                        if binding.ready { false } else { binding.ready = true; true }
+                    } else { false }
                 }
             };
             if became_ready {
@@ -6266,13 +6493,7 @@ async fn create_institution_webview(
     app: &AppHandle,
     inner: &Arc<Mutex<SideraInstitutionRuntimeInner>>,
 ) -> Result<Webview, String> {
-    let data_directory = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|_| "SIDERA_INSTITUTION_DATA_DIRECTORY_UNAVAILABLE".to_string())?
-        .join(INSTITUTION_DATA_DIRECTORY);
-    fs::create_dir_all(&data_directory)
-        .map_err(|_| "SIDERA_INSTITUTION_DATA_DIRECTORY_CREATE_FAILED".to_string())?;
+    let data_directory = crate::sidera_institution_browser::shared_data_directory(app)?;
     let window = app
         .get_window("main")
         .ok_or_else(|| "SIDERA_INSTITUTION_MAIN_WINDOW_MISSING".to_string())?;
@@ -6364,9 +6585,12 @@ async fn create_institution_webview(
                 return;
             }
             let (current, pending, active_kind, searching, database_status, restore_inflight) = {
-                let guard = page_inner
+                let mut guard = page_inner
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.webview_generation == generation {
+                    guard.shared_parent_load_sequence = guard.shared_parent_load_sequence.saturating_add(1);
+                }
                 (
                     guard.webview_generation == generation,
                     guard.pending_initial_navigation_epoch.is_some(),
@@ -7234,30 +7458,6 @@ async fn ensure_database_session_internal(
     ))
 }
 
-fn show_official_login_surface(app: &AppHandle) -> Result<(), String> {
-    let window = app
-        .get_window("main")
-        .ok_or_else(|| "SIDERA_INSTITUTION_MAIN_WINDOW_MISSING".to_string())?;
-    let webview = app
-        .get_webview(INSTITUTION_WEBVIEW_LABEL)
-        .ok_or_else(|| "SIDERA_INSTITUTION_SESSION_UNINITIALIZED".to_string())?;
-    let size = window
-        .inner_size()
-        .map_err(|_| "SIDERA_INSTITUTION_AUTH_WINDOW_SIZE_FAILED".to_string())?;
-    let scale = window
-        .scale_factor()
-        .map_err(|_| "SIDERA_INSTITUTION_AUTH_WINDOW_SIZE_FAILED".to_string())?;
-    let width = (size.width as f64 / scale).max(720.0);
-    let height = (size.height as f64 / scale).max(560.0);
-    webview
-        .set_position(LogicalPosition::new(0.0, 0.0))
-        .and_then(|_| webview.set_size(LogicalSize::new(width, height)))
-        .and_then(|_| webview.show())
-        .map_err(|_| "SIDERA_INSTITUTION_AUTH_SURFACE_SHOW_FAILED".to_string())?;
-    let _ = webview.set_focus();
-    Ok(())
-}
-
 fn background_transport_park_position(
     physical_width: u32,
     physical_height: u32,
@@ -7324,6 +7524,15 @@ async fn begin_institution_connection(
     inner: &Arc<Mutex<SideraInstitutionRuntimeInner>>,
     goal: SideraInstitutionConnectionGoal,
 ) -> Result<SideraInstitutionSessionState, String> {
+    begin_institution_connection_for_search(app, inner, goal, None).await
+}
+
+async fn begin_institution_connection_for_search(
+    app: &AppHandle,
+    inner: &Arc<Mutex<SideraInstitutionRuntimeInner>>,
+    goal: SideraInstitutionConnectionGoal,
+    task_id: Option<&str>,
+) -> Result<SideraInstitutionSessionState, String> {
     {
         let mut guard = inner
             .lock()
@@ -7365,7 +7574,19 @@ async fn begin_institution_connection(
         let mut guard = inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(task_id) = task_id {
+            if !guard.research_search.active().is_some_and(|r| r.task_id == task_id) {
+                return Err("SIDERA_RESEARCH_SEARCH_CANCELLED".into());
+            }
+            // Do not borrow/close an unrelated manually opened transaction.
+            if guard.connection.current().is_some_and(|c| !c.phase.is_terminal()) {
+                return Err("SIDERA_INSTITUTION_CONNECTION_BUSY".into());
+            }
+        }
         let outcome = begin_connection_locked(&mut guard, goal);
+        if let (Some(task_id), InstitutionConnectionBeginOutcome::Started(token)) = (task_id, &outcome) {
+            guard.research_database_auth = Some(ResearchDatabaseAuthBinding { task_id: task_id.into(), token: token.clone(), parent_generation: None });
+        }
         (outcome, guard.session.clone())
     };
     emit_session(app, &state);
@@ -7430,6 +7651,11 @@ async fn begin_institution_connection(
             return Err(code);
         }
     };
+    if task_id.is_some_and(|id| !research_run_is_current(inner, id)) {
+        finalize_connection_window(app, inner, &token, InstitutionConnectionTerminal::Cancelled,
+            "SIDERA_INSTITUTION_CONNECTION_CANCELLED", "当前问题已停止，未打开新的认证页面。", None, true);
+        return Err("SIDERA_RESEARCH_SEARCH_CANCELLED".into());
+    }
     let parent = if let Some(parent) = app.get_webview(INSTITUTION_WEBVIEW_LABEL) {
         parent
     } else {
@@ -7450,6 +7676,18 @@ async fn begin_institution_connection(
             }
         }
     };
+    if task_id.is_some() {
+        let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+        let generation = guard.webview_generation;
+        if let Some(binding) = guard.research_database_auth.as_mut().filter(|b| b.token == token) {
+            binding.parent_generation = Some(generation);
+        }
+    }
+    if task_id.is_some_and(|id| !research_run_is_current(inner, id)) {
+        finalize_connection_window(app, inner, &token, InstitutionConnectionTerminal::Cancelled,
+            "SIDERA_INSTITUTION_CONNECTION_CANCELLED", "当前问题已停止，未打开新的认证页面。", None, true);
+        return Err("SIDERA_RESEARCH_SEARCH_CANCELLED".into());
+    }
     start_initial_navigation(
         app,
         inner,
@@ -7484,6 +7722,9 @@ pub async fn sidera_institution_connection_begin(
     input: InstitutionConnectionBeginInput,
 ) -> Result<SideraInstitutionSessionState, String> {
     ensure_whu(&input.institution_id)?;
+    if state.inner.lock().unwrap_or_else(|p| p.into_inner()).search_worker_task.is_some() {
+        return Err("SIDERA_INSTITUTION_AGENT_BUSY".into());
+    }
     begin_institution_connection(&app, &state.inner, input.goal).await
 }
 
@@ -7531,7 +7772,7 @@ pub async fn sidera_institution_session_restore_cancel(
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.restore_inflight {
+        if !guard.restore_inflight || guard.search_worker_task.is_some() {
             false
         } else {
             invalidate_session_restore_locked(&mut guard);
@@ -7566,6 +7807,9 @@ pub async fn sidera_institution_session_ensure(
     input: InstitutionSessionEnsureInput,
 ) -> Result<SideraInstitutionSessionState, String> {
     ensure_whu(&input.institution_id)?;
+    if state.inner.lock().unwrap_or_else(|p| p.into_inner()).search_worker_task.is_some() {
+        return Err("SIDERA_INSTITUTION_AGENT_BUSY".into());
+    }
     begin_institution_connection(
         &app,
         &state.inner,
@@ -7832,6 +8076,10 @@ fn research_run_is_current(
     let guard = inner
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    research_run_is_active_locked(&guard, task_id)
+}
+
+fn research_run_is_active_locked(guard: &SideraInstitutionRuntimeInner, task_id: &str) -> bool {
     guard.research_search.active().is_some_and(|run| {
         run.task_id == task_id
             && !matches!(
@@ -7849,6 +8097,10 @@ async fn wait_for_research_database_auth(
     inner: &Arc<Mutex<SideraInstitutionRuntimeInner>>,
     task_id: &str,
 ) -> Result<(), (&'static str, &'static str)> {
+    use research_hotspots_core::institution_agent::{institution_auth_wait, InstitutionAuthWait};
+    let expected = inner.lock().unwrap_or_else(|p| p.into_inner()).research_database_auth.as_ref()
+        .filter(|b| b.task_id == task_id).map(|b| b.token.clone())
+        .ok_or(("SIDERA_RESEARCH_SEARCH_AUTH_UNBOUND", "认证没有绑定当前问题，已停止本次检索。"))?;
     loop {
         if !research_run_is_current(inner, task_id) {
             return Err((
@@ -7856,23 +8108,24 @@ async fn wait_for_research_database_auth(
                 "当前后台检索已被取消或替换。",
             ));
         }
-        let auth = {
+        let (decision, failure_code) = {
             let guard = inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.session.database_auth.clone()
+            let current = guard.connection.current();
+            (institution_auth_wait(&expected, guard.connection.current_token().as_ref(),
+                current.as_ref().map(|c| c.phase), true), current.map(|c| c.code).unwrap_or_default())
         };
-        match auth.status {
-            SideraInstitutionAuthStatus::Ready => {
+        match decision {
+            InstitutionAuthWait::Ready => {
                 park_institution_background_transport(app)?;
                 return Ok(());
             }
-            SideraInstitutionAuthStatus::Failed | SideraInstitutionAuthStatus::Cancelled => {
-                return Err((
-                    "SIDERA_RESEARCH_SEARCH_AUTH_FAILED",
-                    "武汉大学官方登录未完成；本次后台检索保持失败，不会打开检索网页或自动重试。",
-                ));
+            InstitutionAuthWait::Failed | InstitutionAuthWait::Cancelled => {
+                return Err(research_hotspots_core::institution_agent::institution_auth_terminal_error(
+                    decision == InstitutionAuthWait::Cancelled, &failure_code));
             }
+            InstitutionAuthWait::Stale => return Err(("SIDERA_RESEARCH_SEARCH_AUTH_STALE", "认证已被其他操作替代；当前问题结束。")),
             _ => {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
@@ -8544,7 +8797,8 @@ async fn run_research_search_task(
             "SIDERA_RESEARCH_SEARCH_AWAITING_USER_AUTH",
             "请在唯一可见的武汉大学官方登录页面完成认证；成功后当前检索将自动恢复。",
         );
-        if let Err(code) = show_official_login_surface(&app) {
+        if let Err(code) = begin_institution_connection_for_search(&app, &inner,
+            SideraInstitutionConnectionGoal::DatabaseAccess, Some(&task_id)).await {
             finish_research_failure(
                 &app,
                 &inner,
@@ -8638,6 +8892,183 @@ pub async fn sidera_research_search_start(
     state: State<'_, SideraInstitutionRuntimeState>,
     input: ResearchSearchStartInput,
 ) -> Result<SideraResearchSearchState, String> {
+    start_research_search_owned(app, state.inner(), input, None).await
+}
+
+struct AgentSearchCompletion {
+    app: AppHandle, runtime: Arc<Mutex<SideraInstitutionRuntimeInner>>,
+    task_id: String,
+    owner: Option<research_hotspots_core::institution_agent::InstitutionTaskOwner>,
+}
+
+fn cleanup_research_auth(app: &AppHandle, inner: &Arc<Mutex<SideraInstitutionRuntimeInner>>, task_id: &str) {
+    let (database, discovery) = {
+        let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
+        let database = if guard.research_database_auth.as_ref().is_some_and(|b| b.task_id == task_id) {
+            guard.research_database_auth.take()
+        } else { None };
+        let discovery = guard.academic_discovery_auth.as_ref()
+            .filter(|b| b.resume.as_ref().is_some_and(|r| r.task_id == task_id)).cloned();
+        (database, discovery)
+    };
+    if let Some(binding) = database {
+        finalize_connection_window(app, inner, &binding.token, InstitutionConnectionTerminal::Cancelled,
+            "SIDERA_INSTITUTION_CONNECTION_CANCELLED", "本次问题已结束，取消所属认证等待；登录与其他窗口不变。", None, true);
+    }
+    if let Some(binding) = discovery {
+        finish_discovery_auth_cancelled(app, inner, &binding,
+            "SIDERA_INSTITUTION_DISCOVERY_AUTH_CANCELLED", "本次问题已结束，取消所属认证等待；已有结果保留。");
+    }
+}
+impl Drop for AgentSearchCompletion {
+    fn drop(&mut self) {
+        use research_hotspots_core::institution_agent::{FrozenInstitutionSearch, InstitutionReadingRoute};
+        cleanup_research_auth(&self.app, &self.runtime, &self.task_id);
+        let restored = {
+            let mut guard = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.search_worker_task.as_deref() != Some(&self.task_id) { return; }
+            guard.search_worker_task = None;
+            let Some(owner) = &self.owner else { return; };
+            if guard.agent_owner.as_ref() != Some(owner) { return; }
+            let state = guard.research_search.state_snapshot();
+            let run = state.last_failure.as_ref().map(|f| &f.terminal_snapshot)
+                .or(state.displayed_snapshot.as_ref()).or_else(|| state.active_attempt.as_ref().map(|a| &a.run));
+            if let Some(run) = run {
+                let routes = run.candidates.iter().filter_map(|candidate| candidate.detail_locator.as_ref()
+                    .and_then(|locator| guard.research_detail_urls.get(locator)).and_then(|url| InstitutionReadingRoute::from_url(url))
+                    .map(|route| (candidate.id.clone(), route))).collect();
+                let frozen = FrozenInstitutionSearch { run: run.clone(), routes };
+                guard.agent_snapshots.insert(frozen.run.task_id.clone(), (owner.clone(), frozen));
+            }
+            if let Some((store, detail, full)) = guard.agent_saved_workbench.take() {
+                guard.research_search = store; guard.research_detail_urls = detail; guard.research_full_text_urls = full;
+            }
+            guard.agent_owner = None;
+            guard.research_search.state_snapshot()
+        };
+        emit_research_search(&self.app, &restored);
+    }
+}
+
+/// Called by the existing serial Agent worker, never on stdout's reader thread.
+pub fn execute_agent_institution_search(
+    app: &AppHandle, owner: research_hotspots_core::institution_agent::InstitutionTaskOwner,
+    request_id: &str, params: serde_json::Value, cancel: &crate::sidera_tool_lifecycle::ToolCancellation,
+    on_auth: impl Fn(bool),
+) -> Result<research_hotspots_core::institution_agent::FrozenInstitutionSearch, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct SearchParams {
+        query: String, #[serde(default)] filters: Option<LiteratureSearchFilters>,
+        #[serde(default = "default_research_result_limit")] result_limit: usize,
+    }
+    let params: SearchParams = serde_json::from_value(params).map_err(|_| "SIDERA_INSTITUTION_AGENT_SEARCH_INPUT_INVALID")?;
+    let state = app.state::<SideraInstitutionRuntimeState>();
+    let key = serde_json::to_vec(&(&owner, request_id)).map_err(|_| "SIDERA_INSTITUTION_AGENT_SEARCH_INPUT_INVALID")?;
+    let mut input = ResearchSearchStartInput { query: params.query,
+        client_request_id: format!("agent-{:x}", Sha256::digest(key)),
+        start_reason: Default::default(), filters: params.filters, result_limit: params.result_limit };
+    if input.filters.as_ref().is_some_and(|filters| filters.record_kinds.is_empty()) {
+        input.filters.as_mut().unwrap().record_kinds = LiteratureSearchRequest::whu("").filters.record_kinds;
+    }
+    cancel.check()?;
+    let started = tauri::async_runtime::block_on(start_research_search_owned(app.clone(), state.inner(), input, Some(owner.clone())))?;
+    let task_id = started.active_attempt.as_ref().ok_or("SIDERA_RESEARCH_SEARCH_NOT_ACTIVE")?.run.task_id.clone();
+    let mut previous_waiting = false;
+    let result = loop {
+        if let Err(code) = cancel.check() {
+            let next = {
+                let mut guard = state.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.agent_owner.as_ref() == Some(&owner) && guard.research_search.active().is_some_and(|run| run.task_id == task_id) {
+                    guard.research_search.cancel(now_ms());
+                    Some(guard.research_search.state_snapshot())
+                } else { None }
+            };
+            if let Some(next) = next { emit_research_search(app, &next); }
+            // The async task retains its lease until cleanup actually finishes.
+            break Err(code);
+        }
+        let (snapshot, waiting) = {
+            let guard = state.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let snapshot = guard.agent_snapshots.get(&task_id).filter(|(o, _)| o == &owner).map(|(_, s)| s.clone());
+            let waiting = guard.agent_owner.as_ref() == Some(&owner) && guard.research_search.state().active_attempt.as_ref()
+                .is_some_and(|a| a.run.task_id == task_id && a.run.status == ResearchSearchStatus::AwaitingUserAuth);
+            (snapshot, waiting)
+        };
+        // Only the connector's exact, owned official-auth state pauses clocks.
+        cancel.set_auth_waiting(waiting);
+        if waiting != previous_waiting { on_auth(waiting); previous_waiting = waiting; }
+        if let Some(snapshot) = snapshot { break Ok(snapshot); }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    cancel.set_auth_waiting(false);
+    result
+}
+
+#[tauri::command]
+pub async fn sidera_agent_institution_snapshot(
+    state: State<'_, SideraInstitutionRuntimeState>, input: crate::sidera_conversations::ConversationIdInput,
+) -> Result<SideraResearchSearchState, String> {
+    let guard = state.inner.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.agent_owner.as_ref().is_some_and(|o| o.same_workspace_conversation(&input.database_dir, &input.project_id, &input.conversation_id)) {
+        return Ok(guard.research_search.state_snapshot());
+    }
+    let latest = guard.agent_snapshots.values().filter(|(o, _)| o.same_workspace_conversation(&input.database_dir, &input.project_id, &input.conversation_id))
+        .max_by_key(|(_, s)| s.run.started_at_ms);
+    Ok(SideraResearchSearchState { displayed_snapshot: latest.map(|(_, s)| s.run.clone()), ..Default::default() })
+}
+
+/// In-memory reload only: retain the existing exact workspace/conversation and
+/// search-ID checks used by native reference navigation. Never pick "latest".
+pub(crate) fn agent_read_search_snapshot(app: &AppHandle,
+    owner: &research_hotspots_core::institution_agent::InstitutionTaskOwner, search_id: &str,
+) -> Result<(research_hotspots_core::institution_agent::InstitutionTaskOwner,
+    research_hotspots_core::institution_agent::FrozenInstitutionSearch), String> {
+    let state = app.state::<SideraInstitutionRuntimeState>();
+    let guard = state.inner.lock().map_err(|_| "SIDERA_INSTITUTION_RUNTIME_LOCKED")?;
+    let scope = crate::sidera_conversations::ConversationIdInput {
+        database_dir: owner.database_dir.clone(), project_id: owner.project_id.clone(),
+        conversation_id: owner.conversation_id.clone(),
+    };
+    let frozen = frozen_agent_target(&guard, &scope, Some(search_id), None)?;
+    Ok((owner.clone(), frozen))
+}
+
+fn frozen_agent_target(
+    guard: &SideraInstitutionRuntimeInner, scope: &crate::sidera_conversations::ConversationIdInput,
+    search_id: Option<&str>, evidence_id: Option<&str>,
+) -> Result<research_hotspots_core::institution_agent::FrozenInstitutionSearch, String> {
+    if let Some(id) = evidence_id {
+        let saved = crate::sidera_conversations::institution_abstracts(scope)?.into_iter().find(|e| e.id == id);
+        // A just-completed answer may be clicked before frontend persistence
+        // finishes. Resolve its hash from this owner's immutable in-memory run;
+        // never borrow the latest query or another conversation's candidates.
+        let evidence = saved.or_else(|| guard.agent_snapshots.values()
+            .filter(|(o, _)| o.same_workspace_conversation(&scope.database_dir, &scope.project_id, &scope.conversation_id))
+            .flat_map(|(_, frozen)| frozen.run.candidates.iter().filter_map(|c| frozen.abstract_evidence(&c.id).ok()))
+            .find(|e| e.id == id)).ok_or("SIDERA_INSTITUTION_AGENT_HISTORY_NOT_FOUND")?;
+        let mut routes = HashMap::new();
+        if let Some(route) = &evidence.reading_route { routes.insert(evidence.candidate.id.clone(), route.clone()); }
+        return Ok(research_hotspots_core::institution_agent::FrozenInstitutionSearch { run: evidence.as_run()?, routes });
+    }
+    let search_id = search_id.ok_or("SIDERA_INSTITUTION_AGENT_SEARCH_ID_REQUIRED")?;
+    if guard.agent_owner.as_ref().is_some_and(|o| o.same_workspace_conversation(&scope.database_dir, &scope.project_id, &scope.conversation_id)) {
+        if let Some(run) = guard.research_search.displayed().filter(|run| run.task_id == search_id) {
+            let routes = run.candidates.iter().filter_map(|c| c.detail_locator.as_ref().and_then(|id| guard.research_detail_urls.get(id))
+                .and_then(|url| research_hotspots_core::institution_agent::InstitutionReadingRoute::from_url(url)).map(|route| (c.id.clone(), route))).collect();
+            return Ok(research_hotspots_core::institution_agent::FrozenInstitutionSearch { run: run.clone(), routes });
+        }
+    }
+    let (owner, frozen) = guard.agent_snapshots.get(search_id)
+        .ok_or("SIDERA_INSTITUTION_AGENT_SNAPSHOT_STALE")?;
+    if !owner.same_workspace_conversation(&scope.database_dir, &scope.project_id, &scope.conversation_id) { return Err("SIDERA_INSTITUTION_AGENT_OWNER_MISMATCH".into()); }
+    Ok(frozen.clone())
+}
+
+async fn start_research_search_owned(
+    app: AppHandle, state: &SideraInstitutionRuntimeState, input: ResearchSearchStartInput,
+    owner: Option<research_hotspots_core::institution_agent::InstitutionTaskOwner>,
+) -> Result<SideraResearchSearchState, String> {
     let ResearchSearchStartInput {
         query: raw_query,
         client_request_id,
@@ -8654,13 +9085,25 @@ pub async fn sidera_research_search_start(
         request.filters = filters;
     }
     request.result_limit = result_limit;
+    research_hotspots_core::research_search::validate_literature_search_request(request.clone()).map_err(str::to_string)?;
     let (search_state, started, task_id) = {
         let mut guard = state
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let webview_generation = guard.webview_generation;
-        let (search_state, started) = guard
+        // One shared institution worker. Never replace another owner's work.
+        if guard.search_worker_task.is_some() || guard.agent_owner.is_some() || guard.research_search.active().is_some() {
+            if owner.is_none() && guard.agent_owner.is_none() && guard.research_search.state().active_attempt.as_ref()
+                .is_some_and(|attempt| attempt.client_request_id == client_request_id) { return Ok(guard.research_search.state_snapshot()); }
+            return Err("SIDERA_INSTITUTION_AGENT_BUSY".into());
+        }
+        if owner.is_some() {
+            let saved = (std::mem::take(&mut guard.research_search), std::mem::take(&mut guard.research_detail_urls), std::mem::take(&mut guard.research_full_text_urls));
+            guard.agent_saved_workbench = Some(saved);
+            guard.agent_owner = owner.clone();
+        }
+        let begun = guard
             .research_search
             .begin_with_context(
                 request,
@@ -8668,13 +9111,26 @@ pub async fn sidera_research_search_start(
                 start_reason,
                 webview_generation,
                 now_ms(),
-            )
-            .map_err(str::to_string)?;
+            );
+        let (_, started) = match begun {
+            Ok(value) => value,
+            Err(code) => {
+                // Invalid admission must not strand the Agent lease/workbench.
+                if let Some((store, detail, full)) = guard.agent_saved_workbench.take() {
+                    guard.research_search = store; guard.research_detail_urls = detail; guard.research_full_text_urls = full;
+                }
+                guard.agent_owner = None;
+                return Err(code.to_string());
+            }
+        };
+        guard.research_search.set_owner(owner.clone());
+        let search_state = guard.research_search.state_snapshot();
         let task_id = search_state
             .active_attempt
             .as_ref()
             .map(|attempt| attempt.run.task_id.clone());
         if started {
+            guard.search_worker_task = task_id.clone();
             if let Some(binding) = guard.legacy_academic_transport.take() {
                 guard.search = binding.previous_search;
                 guard.active_task_id = binding.previous_active_task_id;
@@ -8698,7 +9154,9 @@ pub async fn sidera_research_search_start(
         let runtime = state.inner.clone();
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
+            let completion = AgentSearchCompletion { app: app_handle.clone(), runtime: runtime.clone(), task_id: task_id.clone(), owner };
             run_research_search_task(app_handle, runtime, task_id, query).await;
+            drop(completion);
         });
     }
     Ok(search_state)
@@ -8715,6 +9173,7 @@ pub async fn sidera_research_search_cancel(
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.agent_owner.is_some() { return Err("SIDERA_INSTITUTION_AGENT_BUSY".into()); }
         if let Some(task_id) = input.task_id.as_deref() {
             if guard
                 .research_search
@@ -8763,6 +9222,7 @@ pub async fn sidera_research_search_snapshot(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let search_state = guard.research_search.state_snapshot();
+    let search_state = guard.agent_saved_workbench.as_ref().map_or(search_state, |saved| saved.0.state_snapshot());
     if let Some(requested) = input.task_id.as_deref() {
         let matches = search_state
             .active_attempt
@@ -8795,28 +9255,25 @@ pub async fn sidera_research_result_open(
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let run = guard
+        if guard.search_worker_task.is_some() { return Err("SIDERA_INSTITUTION_AGENT_BUSY".into()); }
+        let frozen = input.owner.as_ref().map(|scope| frozen_agent_target(&guard, scope, input.search_id.as_deref(), input.evidence_id.as_deref())).transpose()?;
+        let run = frozen.as_ref().map(|f| &f.run).or_else(|| guard
             .research_search
-            .displayed()
+            .displayed())
             .ok_or_else(|| "SIDERA_RESEARCH_SEARCH_SNAPSHOT_UNAVAILABLE".to_string())?;
         let candidate = run
             .candidates
             .iter()
             .find(|candidate| candidate.id == input.candidate_id)
             .ok_or_else(|| "SIDERA_RESEARCH_SEARCH_CANDIDATE_STALE".to_string())?;
-        let locator = if target == "full-text" {
-            candidate.full_text_locator.as_deref()
+        let url = if let Some(frozen) = &frozen {
+            frozen.routes.get(&candidate.id).ok_or("SIDERA_RESEARCH_SEARCH_LOCATOR_UNAVAILABLE")?.url()?
         } else {
-            candidate.detail_locator.as_deref()
-        }
-        .ok_or_else(|| "SIDERA_RESEARCH_SEARCH_LOCATOR_UNAVAILABLE".to_string())?;
-        let url = if target == "full-text" {
-            guard.research_full_text_urls.get(locator)
-        } else {
-            guard.research_detail_urls.get(locator)
-        }
-        .cloned()
-        .ok_or_else(|| "SIDERA_RESEARCH_SEARCH_LOCATOR_STALE".to_string())?;
+            let locator = if target == "full-text" { candidate.full_text_locator.as_deref() } else { candidate.detail_locator.as_deref() }
+                .ok_or("SIDERA_RESEARCH_SEARCH_LOCATOR_UNAVAILABLE")?;
+            if target == "full-text" { guard.research_full_text_urls.get(locator) } else { guard.research_detail_urls.get(locator) }
+                .cloned().ok_or("SIDERA_RESEARCH_SEARCH_LOCATOR_STALE")?
+        };
         let context = crate::sidera_institution_browser::SideraInstitutionBrowserContext {
             institution_id: Some("whu".to_string()),
             source: Some("academic-discovery".to_string()),
@@ -8826,6 +9283,14 @@ pub async fn sidera_research_result_open(
             result_title: Some(candidate.title.clone()),
         };
         (url, context)
+    };
+    // Shared record guard runs before either native or external navigation;
+    // even stale in-memory REST locators cannot bypass it.
+    let url = if target != "full-text" || input.owner.is_some() {
+        validate_whu_record_reading_url(&url)
+            .map_err(|code| code.to_string())?.url
+    } else {
+        url
     };
     if input.mode == "system" {
         app.opener()
@@ -8858,17 +9323,27 @@ pub async fn sidera_import_review_create_from_search(
     state: State<'_, SideraInstitutionRuntimeState>,
     input: ResearchImportReviewCreateInput,
 ) -> Result<research_hotspots_core::import_review::SideraImportReviewBatch, String> {
+    if input.require_isolated_library {
+        crate::sidera_documents::require_single_acquisition_library(&app, input.database_dir.clone())?;
+        if input.candidate_ids.len() != 1 { return Err("SIDERA_SINGLE_FULL_TEXT_ONE_CANDIDATE_REQUIRED".to_string()); }
+    }
     if input.candidate_ids.is_empty() {
         return Err("SIDERA_IMPORT_REVIEW_CANDIDATES_REQUIRED".to_string());
+    }
+    if let Some(scope) = &input.owner {
+        if input.database_dir.as_deref() != Some(scope.database_dir.as_str()) || input.project_id.as_deref() != Some(scope.project_id.as_str()) {
+            return Err("SIDERA_INSTITUTION_AGENT_OWNER_MISMATCH".into());
+        }
     }
     let (query, producer_version, candidates) = {
         let guard = state
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let run = guard
-            .research_search
-            .displayed()
+        let frozen = input.owner.as_ref().map(|scope| frozen_agent_target(&guard, scope, Some(&input.search_id), input.evidence_id.as_deref())).transpose()?;
+        let run = frozen.as_ref().map(|f| &f.run).or_else(|| guard
+            .agent_saved_workbench.as_ref().map(|(store, _, _)| store).unwrap_or(&guard.research_search)
+            .displayed())
             .ok_or_else(|| "SIDERA_RESEARCH_SEARCH_SNAPSHOT_UNAVAILABLE".to_string())?;
         if run.task_id != input.search_id || run.epoch != input.generation {
             return Err("SIDERA_IMPORT_REVIEW_SEARCH_GENERATION_STALE".to_string());
@@ -8920,6 +9395,16 @@ pub async fn sidera_import_review_create_from_search(
                         "producerVersions": candidate.producer_versions,
                         "sourceIds": candidate.source_ids,
                         "fields": candidate.field_provenance,
+                        // A reading route is separate from canonical identity.
+                        // Only the explicit single-paper route persists this handoff.
+                        "officialReadingNavigation": input.require_isolated_library,
+                        "officialReadingUrl": if input.require_isolated_library {
+                            if let Some(frozen) = &frozen { frozen.routes.get(&candidate.id).and_then(|route| route.url().ok()) } else {
+                                candidate.detail_locator.as_ref().and_then(|locator| guard.agent_saved_workbench.as_ref()
+                                    .map(|(_, detail, _)| detail).unwrap_or(&guard.research_detail_urls).get(locator))
+                                    .and_then(|url| validate_whu_record_reading_url(url).ok()).map(|target| target.url)
+                            }
+                        } else { None },
                     }),
                 },
             );
@@ -8964,6 +9449,7 @@ pub async fn sidera_institution_search_start(
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.agent_owner.is_some() { return Err("SIDERA_INSTITUTION_AGENT_BUSY".into()); }
             guard
                 .research_search
                 .state()
@@ -8982,7 +9468,6 @@ pub async fn sidera_institution_search_start(
         };
         return Ok(research_run_to_institution_snapshot(&run));
     }
-    close_academic_result_webview(&app, &state.inner);
     let webview = app
         .get_webview(INSTITUTION_WEBVIEW_LABEL)
         .ok_or_else(|| "SIDERA_INSTITUTION_SESSION_UNINITIALIZED".to_string())?;
@@ -9002,9 +9487,13 @@ pub async fn sidera_institution_search_start(
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.search_worker_task.is_some() || guard.agent_owner.is_some() || guard.research_search.active().is_some() {
+            return Err("SIDERA_INSTITUTION_AGENT_BUSY".into());
+        }
         guard.epoch = guard.epoch.saturating_add(1);
         guard.sequence = guard.sequence.saturating_add(1);
         let task_id = format!("institution-{}-{}", started_at_ms, guard.epoch);
+        guard.search_worker_task = Some(task_id.clone());
         guard.active_task_id = Some(task_id.clone());
         guard.detail_urls.entry(source).or_default().clear();
         guard.full_text_urls.entry(source).or_default().clear();
@@ -9050,9 +9539,11 @@ pub async fn sidera_institution_search_start(
     };
     emit_search(&app, &snapshot);
     emit_session(&app, &session);
+    close_academic_result_webview(&app, &state.inner);
     let runtime = state.inner.clone();
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
+        let _completion = AgentSearchCompletion { app: app_handle.clone(), runtime: runtime.clone(), task_id: task_id.clone(), owner: None };
         if let Err((code, message)) = run_institution_search_with_pauseable_timeout(
             &app_handle,
             &runtime,
@@ -9081,6 +9572,7 @@ pub async fn sidera_institution_search_cancel(
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.agent_owner.is_some() { return Err("SIDERA_INSTITUTION_AGENT_BUSY".into()); }
         let projected = guard
             .research_search
             .active()
@@ -9116,6 +9608,7 @@ pub async fn sidera_institution_search_cancel(
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.agent_owner.is_some() { return Err("SIDERA_INSTITUTION_AGENT_BUSY".into()); }
         if let Some(requested) = input.task_id.as_deref() {
             if guard.active_task_id.as_deref() != Some(requested) {
                 return Err("SIDERA_INSTITUTION_SEARCH_TASK_STALE".to_string());
@@ -9208,6 +9701,7 @@ pub async fn sidera_institution_result_open(
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.search_worker_task.is_some() { return Err("SIDERA_INSTITUTION_AGENT_BUSY".into()); }
         guard.result_open_epoch = guard.result_open_epoch.saturating_add(1);
         let source_urls = if target == "full-text" {
             guard.full_text_urls.get(&source)
@@ -9251,6 +9745,12 @@ pub async fn sidera_institution_result_open(
         };
         let _ = fallback;
         (url, context)
+    };
+    let url = if target != "full-text" && source == SideraInstitutionSearchSource::AcademicDiscovery {
+        validate_whu_record_reading_url(&url)
+            .map_err(|code| code.to_string())?.url
+    } else {
+        url
     };
     if input.mode == "system" {
         let safe = safe_external_display_url(&url)
@@ -9347,6 +9847,9 @@ pub async fn sidera_institution_session_reset(
     input: InstitutionIdInput,
 ) -> Result<SideraInstitutionSessionState, String> {
     ensure_whu(&input.institution_id)?;
+    if state.inner.lock().unwrap_or_else(|p| p.into_inner()).search_worker_task.is_some() {
+        return Err("SIDERA_INSTITUTION_AGENT_BUSY".into());
+    }
     close_academic_result_webview(&app, &state.inner);
     {
         let mut guard = state
@@ -10293,7 +10796,7 @@ fn begin_structured_pagination(
     if previous_page.has_more == Some(false) {
         return Ok(StructuredPaginationBasis::Exhausted);
     }
-    let Some(current_page_number) = previous_page.page_number else {
+    let Some(current_page_number) = run.structured.last_page_number.or(previous_page.page_number) else {
         run.structured.failure_code = Some(STRUCTURED_PAGINATION_METADATA_MISSING.to_string());
         return Err((
             STRUCTURED_PAGINATION_METADATA_MISSING,
@@ -10301,6 +10804,7 @@ fn begin_structured_pagination(
         ));
     };
     let expected_page_number = current_page_number.saturating_add(1);
+    run.structured.pagination_step = run.structured.pagination_step.saturating_add(1);
     let previous_identity = previous_page.page_identity.clone();
     run.structured.pending_pagination = Some(StructuredPaginationExpectation {
         task_id: binding.task_id,
@@ -10424,6 +10928,8 @@ async fn collect_academic_pages(
     loop {
         assert_task_current(runtime, task_id)?;
         let _ = wait_while_discovery_auth_active(runtime, task_id).await?;
+        supplement_task_record_navigation(webview, runtime, task_id).await;
+        assert_task_current(runtime, task_id)?;
         if progress.global_budget_reached() {
             progress.page_limit_reached = true;
             break;
@@ -10541,6 +11047,39 @@ async fn collect_academic_pages(
         }
     }
     Ok((pages, exhausted))
+}
+
+async fn supplement_task_record_navigation(
+    webview: &Webview,
+    runtime: &Arc<Mutex<SideraInstitutionRuntimeInner>>,
+    task_id: &str,
+) {
+    let expected = {
+        let guard = runtime.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(binding) = guard.academic_result_webview.as_ref() else { return; };
+        if binding.label != webview.label() || !binding.is_current_for(&guard, task_id) { return; }
+        let Some(run) = guard.legacy_academic_transport.as_ref() else { return; };
+        if run.token.task_id != task_id || !guard.research_search.token_is_current(&run.token)
+            || !run.structured.pages.iter().any(|page| page.record_navigation.iter()
+                .any(|navigation| navigation.reading_url.is_none() && !navigation.ambiguous))
+        { return; }
+        binding.navigation_generation()
+    };
+    // A failed/missing navigation observation must not fail valid abstract data.
+    let Ok(payload) = eval_with_timeout(webview, ACADEMIC_RECORD_NAVIGATION_SCRIPT, Duration::from_secs(2)).await else { return; };
+    if validate_institution_extraction_payload(&payload).is_err() { return; }
+    let Ok(observation) = serde_json::from_str::<WhuNavigationObservation>(&payload) else { return; };
+    let mut guard = runtime.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(binding) = guard.academic_result_webview.as_ref() else { return; };
+    let task_is_current = binding.is_current_for(&guard, task_id)
+        && guard.legacy_academic_transport.as_ref().is_some_and(|run|
+            run.token.task_id == task_id && guard.research_search.token_is_current(&run.token));
+    if !whu_navigation_generation_is_current(&expected, &binding.navigation_generation(), task_is_current) { return; }
+    if let Some(run) = guard.legacy_academic_transport.as_mut() {
+        for page in &mut run.structured.pages {
+            supplement_whu_structured_navigation(page, &observation);
+        }
+    }
 }
 
 fn academic_pagination_click_point(
@@ -12713,6 +13252,79 @@ const ACADEMIC_NEXT_PAGE_INSPECT_SCRIPT: &str = r#"
 })()
 "#;
 
+// Own read-only script: extracts only record mapping and reading/view parameters,
+// not titles, abstracts, result order, page counts or authentication material.
+const ACADEMIC_RECORD_NAVIGATION_SCRIPT: &str = r#"
+(() => {
+  const host = 'whu-primo.hosted.exlibrisgroup.com.cn';
+  const empty = { pageUrl: '', records: [] };
+  const allowed = new Set(['docid', 'context', 'vid', 'search_scope', 'tab', 'lang', 'adaptor', 'fn']);
+  const ignored = new Set(['query', 'sortby', 'facet', 'offset', 'showpnx', 'mode']);
+  const view = new Set(['vid', 'search_scope', 'tab', 'lang']);
+  // Observed official search-page presentation only, not reading-link permission.
+  // Drop these values before returning the projection; unknown/credential keys
+  // still fail closed, and every record href retains the strict reading guard.
+  const pagePresentation = new Set(['institution', 'displaymode', 'bulksize', 'highlight', 'dum', 'displayfield', 'pcavailabiltymode']);
+  const id = (value) => {
+    const text = typeof value === 'string' ? value : Array.isArray(value) ? value[0] : '';
+    return typeof text === 'string' && text.length > 0 && text.length <= 256 && !/[\s\u0000-\u001f\u007f]/.test(text) ? text : '';
+  };
+  const safe = (raw, reading) => {
+    try {
+      const url = new URL(raw, location.origin);
+      if (url.protocol !== 'https:' || url.hostname !== host || url.port || url.username || url.password || url.hash) return null;
+      const permalink = /^\/permalink\/f\/[^/]+\/[^/]+$/.test(url.pathname);
+      if (reading ? !['/primo-explore/fulldisplay', '/primo_library/libweb/action/dlDisplay.do'].includes(url.pathname) && !permalink
+        : !['/primo-explore/search', '/primo-explore/fulldisplay'].includes(url.pathname)) return null;
+      const keys = new Set();
+      for (const [key] of url.searchParams) {
+        const lower = key.toLowerCase();
+        if ((!allowed.has(lower) && !ignored.has(lower) && (reading || !pagePresentation.has(lower))) || keys.has(lower)) return null;
+        keys.add(lower);
+      }
+      for (const key of Array.from(url.searchParams.keys())) {
+        if (ignored.has(key.toLowerCase()) || !reading && !view.has(key.toLowerCase())) url.searchParams.delete(key);
+      }
+      return url;
+    } catch { return null; }
+  };
+  const page = safe(location.href, false);
+  if (!page) return empty;
+  const records = [];
+  const containers = Array.from(document.querySelectorAll('prm-brief-result-container,[data-record-id],[data-doc-id],[data-recordid]')).slice(0, 100);
+  for (const node of containers) {
+    // Optional official DOM binding, read only. If absent, require exact IDs
+    // from DOM attributes or the link itself; never guess a display prefix.
+    let item;
+    try {
+      const element = window.angular?.element(node);
+      item = element?.controller?.('prmBriefResultContainer')?.item || element?.isolateScope?.()?.$ctrl?.item;
+    } catch {}
+    const recordId = id(item?.pnx?.control?.recordid) || id(node.getAttribute('data-record-id')) || id(node.getAttribute('data-recordid'));
+    const dataDisplayId = id(node.getAttribute('data-doc-id'));
+    const boundContext = ['L', 'PC'].includes(item?.context) ? item.context : null;
+    let links = 0;
+    for (const anchor of Array.from(node.querySelectorAll('a[href]')).slice(0, 32)) {
+      if (records.length >= 200 || links >= 8) break;
+      const url = safe(anchor.getAttribute('href'), true);
+      if (!url) continue;
+      let displayId = id(url.searchParams.get('docid') || url.searchParams.get('docId'));
+      if (!displayId && url.pathname.startsWith('/permalink/f/')) {
+        try { displayId = id(decodeURIComponent(url.pathname.split('/').pop())); } catch {}
+      }
+      if (!displayId) continue;
+      const context = ['L', 'PC'].includes(url.searchParams.get('context')) ? url.searchParams.get('context') : boundContext;
+      records.push({ recordId: recordId || dataDisplayId || displayId, displayRecordId: displayId, context, url: url.href });
+      links += 1;
+    }
+    if (!links && recordId && dataDisplayId && records.length < 200) {
+      records.push({ recordId, displayRecordId: dataDisplayId, context: boundContext, url: null });
+    }
+  }
+  return { pageUrl: page.href, records };
+})()
+"#;
+
 const ACADEMIC_INSPECT_SCRIPT: &str = r#"
 (() => {
   const clean = (value, limit = 1000) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, limit);
@@ -13297,6 +13909,7 @@ mod tests {
             pages: vec![first],
             failure_code: Some(STRUCTURED_PAGINATION_STALLED.to_string()),
             pending_pagination: None,
+            ..StructuredAcademicTransportState::default()
         };
         let result =
             structured_connector_result(&structured, &LiteratureSearchRequest::whu("evidence"))

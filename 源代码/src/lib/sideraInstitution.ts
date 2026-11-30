@@ -1,5 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { sideraRecordNavigationErrorMessage } from "./sideraRecordNavigation";
 
 export type SideraInstitutionId = "whu";
 export type SideraInstitutionProbeStatus = "ready" | "partial" | "unavailable";
@@ -581,6 +582,7 @@ export type SideraResearchSearchLifecycleEvent = {
 };
 
 export type SideraResearchSearchState = {
+  owner?: import("./agentInstitution").InstitutionTaskOwner;
   displayedSnapshot: SideraResearchSearchRun | null;
   activeAttempt: SideraResearchSearchAttempt | null;
   lastFailure: SideraResearchSearchFailure | null;
@@ -1021,15 +1023,22 @@ export async function openSideraInstitutionResult(input: {
   institutionId?: SideraInstitutionId;
 }) {
   requireDesktop();
-  return invoke<{ ok: boolean; code: string }>("sidera_institution_result_open", {
-    input: {
-      institutionId: input.institutionId ?? "whu",
-      resultId: input.resultId,
-      mode: input.mode ?? "embedded",
-      source: input.source ?? "academic-discovery",
-      target: input.target ?? "record",
-    },
-  });
+  try {
+    return await invoke<{ ok: boolean; code: string }>("sidera_institution_result_open", {
+      input: {
+        institutionId: input.institutionId ?? "whu",
+        resultId: input.resultId,
+        mode: input.mode ?? "embedded",
+        source: input.source ?? "academic-discovery",
+        target: input.target ?? "record",
+      },
+    });
+  } catch (error) {
+    if ((input.source ?? "academic-discovery") === "academic-discovery" && (input.target ?? "record") === "record") {
+      throw new Error(sideraRecordNavigationErrorMessage(error));
+    }
+    throw error;
+  }
 }
 
 export async function resetSideraInstitutionSession(
@@ -1087,22 +1096,33 @@ export async function openSideraResearchResult(input: {
   candidateId: string;
   target?: "record" | "full-text";
   mode?: "embedded" | "system";
+  searchId?: string;
+  owner?: import("./agentInstitution").InstitutionConversationScope;
+  evidenceId?: string;
 }) {
   requireDesktop();
-  return invoke<{ ok: boolean; code: string }>("sidera_research_result_open", {
-    input: {
-      candidateId: input.candidateId,
-      target: input.target ?? "record",
-      mode: input.mode ?? "embedded",
-    },
-  });
+  try {
+    return await invoke<{ ok: boolean; code: string }>("sidera_research_result_open", {
+      input: {
+        candidateId: input.candidateId,
+        target: input.target ?? "record",
+        mode: input.mode ?? "embedded",
+        searchId: input.searchId, owner: input.owner, evidenceId: input.evidenceId,
+      },
+    });
+  } catch (error) {
+    if ((input.target ?? "record") === "record") {
+      throw new Error(sideraRecordNavigationErrorMessage(error));
+    }
+    throw error;
+  }
 }
 
 export async function listenSideraResearchSearch(
   handler: (state: SideraResearchSearchState) => void,
 ): Promise<UnlistenFn> {
   return listen<SideraResearchSearchState>("sidera-research-search", (event) => {
-    handler(event.payload);
+    if (!event.payload.owner) handler(event.payload);
   });
 }
 

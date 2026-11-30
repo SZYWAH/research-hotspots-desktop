@@ -32,6 +32,11 @@ assert.equal(backend.controlRecovery.status, "PASS");
 const arrays = ["papers", "hotspots", "assignments", "layouts", "lineage"];
 function normalize(snapshot) {
   const copy = structuredClone(snapshot);
+  // v1.1 keeps incomplete checkpoint assembly client-side only. It is not
+  // part of the authoritative backend snapshot and must not affect protocol
+  // replay equality once no checkpoint is pending.
+  assert.equal(copy.pendingLayoutCheckpoint ?? null, null, "completed replay/query must not retain an incomplete client checkpoint");
+  delete copy.pendingLayoutCheckpoint;
   for (const key of arrays) copy[key].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
   return copy;
 }
@@ -46,7 +51,7 @@ for (const scenario of backend.controlRecovery.cases) {
   // Drop the real terminal event: no later event exists to reveal this loss.
   const lostTerminal = events.slice(0, -1).reduce(reduceModelingPreview, null);
   assert.equal(isTerminalModelingPreview(lostTerminal), false);
-  assert.deepEqual(selectNewerModelingPreview(lostTerminal, terminal), terminal, "query recovers lost terminal");
+  assert.deepEqual(normalize(selectNewerModelingPreview(lostTerminal, terminal)), normalize(terminal), "query recovers lost terminal");
 
   // Drop an actual entity batch and replay all remaining events, including the
   // terminal event. An equal-sequence query must repair missing entities too.
@@ -62,7 +67,7 @@ for (const scenario of backend.controlRecovery.cases) {
   assert.equal(gapDetected, true);
   assert.equal(damaged.sequence, terminal.sequence);
   assert.ok(damaged.hotspots.length < terminal.hotspots.length, "lost batch really leaves entities missing");
-  assert.deepEqual(selectNewerModelingPreview(damaged, terminal), terminal, "same-sequence authoritative repair");
+  assert.deepEqual(normalize(selectNewerModelingPreview(damaged, terminal)), normalize(terminal), "same-sequence authoritative repair");
 
   const stale = { ...paused, generation: paused.generation - 1, sequence: terminal.sequence + 100 };
   assert.equal(selectNewerModelingPreview(terminal, stale), terminal);
@@ -80,11 +85,13 @@ for (const scenario of backend.controlRecovery.cases) {
 }
 // Wiring assertions supplement actual reducer execution; these are not native
 // WebView navigation or IPC acceptance.
+const runtime = await readFile(path.join(root, "src/lib/modelingPreviewRuntime.ts"), "utf8");
 const app = await readFile(path.join(root, "src/App.tsx"), "utf8");
-assert.match(app, /needsModelingPreviewRecovery\(current, event\)/);
-assert.match(app, /const recoveryTimer = window\.setInterval/);
-assert.match(app, /!isTerminalModelingPreview\(modelingPreviewRef\.current\)/);
-assert.match(app, /window\.clearInterval\(recoveryTimer\)/);
+assert.match(runtime, /needsModelingPreviewRecovery\(current, event\)/);
+assert.match(runtime, /recoveryTimer = setInterval/);
+assert.match(runtime, /!isTerminalModelingPreview\(state\.snapshot\)/);
+assert.match(runtime, /clearInterval\(recoveryTimer\)/);
+assert.match(app, /useModelingPreviewRuntime/);
 const report = { status: "PASS", scope: "headless real worker + frontend reducer, not native UI",
   fixturePapers: 48, cases: results, freshRegistry: backend.controlRecovery.freshProcessRegistry,
   controlCleanup: backend.controlRecovery.controlCleanup, recoveryWiring: "STATIC_PASS",

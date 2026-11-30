@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { assertAssistantStreamGateWiring } from "./sidera_stream_gate_wiring_fixture.mjs";
+import { assertAssistantReplacementBehavior } from "./sidera_assistant_replacement_fixture.mjs";
 
 import {
   resolveSideraCachePolicy,
@@ -93,7 +95,7 @@ assert.ok(app.includes('label: "兼容模式（上游不支持长缓存时使用
 
 assert.ok(!runtime.includes("TEXT_DECISION_BUFFER_BYTES"));
 assert.ok(!runtime.includes("pending_text"));
-assert.ok(runtime.includes('event_type == "toolcall_start"'));
+assertAssistantStreamGateWiring(runtime);
 assert.ok(runtime.includes("SideraPiEventPayload::AssistantReplace"));
 assert.ok(runtime.includes("SideraTextDeltaDecision::Emit"));
 assert.ok(runtime.includes("SIDERA_PI_LONG_CACHE_UNSUPPORTED"));
@@ -103,11 +105,17 @@ assert.ok(streamGate.includes("tool_first_hides_prose_until_final_release"));
 assert.ok(harness.includes("sidera_stream_gate.rs"));
 assert.ok(bridge.includes('type: "assistant-replace"'));
 assert.ok(bridge.includes("SIDERA_PI_LONG_CACHE_UNSUPPORTED"));
-assert.match(
-  app,
-  /event\.type === "assistant-replace"[\s\S]*?markdown: event\.markdown[\s\S]*?\}\), true\);/u,
-  "assistant replacement must overwrite and checkpoint immediately",
-);
+const replacementBehavior = await assertAssistantReplacementBehavior({ app });
+const replacementRuntime = await read("src/lib/piConversationRuntime.ts");
+const appendedReplacement = replacementRuntime.replace(
+  ': event.markdown } }));', ': turn.assistant.markdown + event.markdown } }));');
+assert.notEqual(appendedReplacement, replacementRuntime, "negative control mutates the real reducer");
+await assert.rejects(assertAssistantReplacementBehavior({ app, runtime: appendedReplacement }),
+  { name: "AssertionError" }, "behavior check must reject appending instead of replacing");
+const delayedReplacement = app.replace('terminal || event.type === "assistant-replace"', "terminal");
+assert.notEqual(delayedReplacement, app, "negative control mutates the real subscription");
+await assert.rejects(assertAssistantReplacementBehavior({ app: delayedReplacement }),
+  { name: "AssertionError" }, "behavior check must reject delayed replacement checkpoints");
 assert.ok(page.includes("sideraPrefersReducedMotion() ? 1 : 2"));
 assert.match(
   dialogStyles,
@@ -128,6 +136,9 @@ console.log(JSON.stringify({
   explicitCompatibilityAfterMigration: "auto",
   firstDelta: "immediate",
   toolPrelude: "replace-on-toolcall-start",
+  replacementBehavior,
+  replacementNegativeControls: 2,
+  rustStreamGate: "WIRING_ONLY_IN_THIS_AUDIT_EXECUTION_TESTED_SEPARATELY",
   reducedMotion: "one-stable-frame-no-timed-text-delay",
   composerHeight: "empty-42-content-clamped-to-100",
   providerCalls: 0,

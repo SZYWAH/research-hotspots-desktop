@@ -1112,6 +1112,258 @@ pub fn delete_document_annotation(
         .map_err(|_| "SIDERA_DOCUMENT_ANNOTATION_DELETE_FAILED".to_string())
 }
 
+/// Project browsing reads stored records only. It never resolves anchors or prepares a database.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SideraProjectEvidenceCursor {
+    pub updated_at_ms: i64,
+    pub id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SideraProjectEvidenceQuery {
+    pub library_directory: PathBuf,
+    pub project_id: String,
+    pub query: String,
+    pub paper_id: Option<String>,
+    pub limit: u32,
+    pub cursor: Option<SideraProjectEvidenceCursor>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SideraProjectEvidenceItem {
+    pub id: String,
+    pub project_id: String,
+    pub paper_id: String,
+    pub document_version_id: String,
+    pub document_sha256: String,
+    pub label: Option<String>,
+    pub note_text: Option<String>,
+    pub quote_preview: String,
+    pub page_index: Option<u32>,
+    pub page_label: Option<String>,
+    pub source_kind: Option<String>,
+    pub anchor_state: String,
+    pub stored_status: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SideraProjectEvidencePage {
+    pub items: Vec<SideraProjectEvidenceItem>,
+    pub next_cursor: Option<SideraProjectEvidenceCursor>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SideraProjectEvidenceDetail {
+    pub id: String,
+    pub project_id: String,
+    pub paper_id: String,
+    pub document_version_id: String,
+    pub document_sha256: String,
+    pub label: Option<String>,
+    pub note_text: Option<String>,
+    pub anchor: SideraDocumentEvidenceAnchor,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+// Both current envelopes and legacy anchors are searchable. Malformed JSON stays a visible row.
+pub const PROJECT_SAVED_EVIDENCE_PAGE_SQL: &str = r#"
+SELECT id,project_id,paper_id,document_version_id,document_sha256,label,note_text,
+       anchor_json,status,created_at_ms,updated_at_ms
+FROM saved_evidence
+WHERE project_id=?1
+  AND (?2='' OR instr(lower(coalesce(label,'')),lower(?2))>0
+       OR instr(lower(coalesce(note_text,'')),lower(?2))>0
+       OR instr(lower(CASE WHEN json_valid(anchor_json)
+          THEN coalesce(json_extract(anchor_json,'$.anchor.quote'),json_extract(anchor_json,'$.quote'),'')
+          ELSE '' END),lower(?2))>0)
+  AND (?3 IS NULL OR paper_id=?3)
+  AND (?4 IS NULL OR updated_at_ms<?4 OR (updated_at_ms=?4 AND id>?5))
+ORDER BY updated_at_ms DESC,id ASC LIMIT ?6
+"#;
+
+pub const PROJECT_SAVED_EVIDENCE_DETAIL_SQL: &str = r#"
+SELECT id,project_id,paper_id,document_version_id,document_sha256,label,note_text,
+       anchor_json,status,created_at_ms,updated_at_ms
+FROM saved_evidence WHERE project_id=?1 AND id=?2 LIMIT 1
+"#;
+
+type ProjectEvidenceRow = (String, String, String, String, String, Option<String>, Option<String>, String, String, i64, i64);
+
+fn project_evidence_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectEvidenceRow> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?,
+        row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?))
+}
+
+fn project_evidence_summary(row: ProjectEvidenceRow) -> SideraProjectEvidenceItem {
+    let parsed = parse_anchor(row.7).ok().filter(|stored| {
+        stored.anchor.document_version_id == row.3 && stored.anchor.document_sha256 == row.4
+    });
+    SideraProjectEvidenceItem {
+        id: row.0, project_id: row.1, paper_id: row.2, document_version_id: row.3,
+        document_sha256: row.4, label: row.5, note_text: row.6,
+        quote_preview: parsed.as_ref().map(|stored| stored.anchor.quote.chars().take(240).collect()).unwrap_or_default(),
+        page_index: parsed.as_ref().map(|stored| stored.anchor.page_index),
+        page_label: parsed.as_ref().map(|stored| stored.anchor.page_label.clone()),
+        source_kind: parsed.as_ref().map(|stored| stored.anchor.source_kind.clone()),
+        anchor_state: if parsed.is_some() { "stored" } else { "corrupt" }.to_string(),
+        stored_status: row.8, created_at_ms: row.9, updated_at_ms: row.10,
+    }
+}
+
+pub fn query_project_saved_evidence(query: SideraProjectEvidenceQuery) -> Result<SideraProjectEvidencePage, String> {
+    let project_id = clean_identity(&query.project_id, "SIDERA_DOCUMENT_PROJECT_INVALID")?;
+    let text = query.query.trim();
+    if text.chars().count() > 200 || query.limit == 0 || query.limit > 100 {
+        return Err("SIDERA_PROJECT_EVIDENCE_QUERY_INVALID".to_string());
+    }
+    let paper_id = query.paper_id.map(|id| clean_identity(&id, "SIDERA_DOCUMENT_PAPER_INVALID")).transpose()?;
+    if let Some(cursor) = &query.cursor {
+        clean_identity(&cursor.id, "SIDERA_PROJECT_EVIDENCE_CURSOR_INVALID")?;
+        if cursor.updated_at_ms < 0 { return Err("SIDERA_PROJECT_EVIDENCE_CURSOR_INVALID".to_string()); }
+    }
+    let Some(connection) = open_evidence_read(&query.library_directory)? else {
+        return Ok(SideraProjectEvidencePage { items: vec![], next_cursor: None });
+    };
+    connection.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(|_| "SIDERA_PROJECT_EVIDENCE_READ_FAILED".to_string())?;
+    let mut statement = connection.prepare(PROJECT_SAVED_EVIDENCE_PAGE_SQL)
+        .map_err(|_| "SIDERA_PROJECT_EVIDENCE_READ_FAILED".to_string())?;
+    let mut rows = statement.query_map(params![project_id, text, paper_id,
+        query.cursor.as_ref().map(|cursor| cursor.updated_at_ms), query.cursor.as_ref().map(|cursor| &cursor.id),
+        query.limit + 1], project_evidence_row)
+        .map_err(|_| "SIDERA_PROJECT_EVIDENCE_READ_FAILED".to_string())?
+        .collect::<Result<Vec<_>, _>>().map_err(|_| "SIDERA_PROJECT_EVIDENCE_READ_FAILED".to_string())?;
+    let more = rows.len() > query.limit as usize;
+    rows.truncate(query.limit as usize);
+    let next_cursor = if more { rows.last().map(|row| SideraProjectEvidenceCursor { updated_at_ms: row.10, id: row.0.clone() }) } else { None };
+    Ok(SideraProjectEvidencePage { items: rows.into_iter().map(project_evidence_summary).collect(), next_cursor })
+}
+
+pub fn get_project_saved_evidence(library_directory: PathBuf, project_id: String, id: String)
+    -> Result<SideraProjectEvidenceDetail, String> {
+    let project_id = clean_identity(&project_id, "SIDERA_DOCUMENT_PROJECT_INVALID")?;
+    let id = clean_identity(&id, "SIDERA_DOCUMENT_SAVED_EVIDENCE_ID_INVALID")?;
+    let Some(connection) = open_evidence_read(&library_directory)? else {
+        return Err("SIDERA_PROJECT_EVIDENCE_NOT_FOUND".to_string());
+    };
+    connection.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(|_| "SIDERA_PROJECT_EVIDENCE_READ_FAILED".to_string())?;
+    let row = connection.query_row(PROJECT_SAVED_EVIDENCE_DETAIL_SQL, params![project_id, id], project_evidence_row)
+        .optional().map_err(|_| "SIDERA_PROJECT_EVIDENCE_READ_FAILED".to_string())?
+        .ok_or_else(|| "SIDERA_PROJECT_EVIDENCE_NOT_FOUND".to_string())?;
+    let stored = parse_anchor(row.7)?;
+    if stored.anchor.document_version_id != row.3 || stored.anchor.document_sha256 != row.4 {
+        return Err("SIDERA_DOCUMENT_EVIDENCE_ANCHOR_CORRUPT".to_string());
+    }
+    Ok(SideraProjectEvidenceDetail { id: row.0, project_id: row.1, paper_id: row.2,
+        document_version_id: row.3, document_sha256: row.4, label: row.5, note_text: row.6,
+        anchor: stored.anchor, created_at_ms: row.9, updated_at_ms: row.10 })
+}
+
+#[cfg(test)]
+mod project_evidence_tests {
+    use super::*;
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            Self(std::env::temp_dir().join(format!("sidera-project-evidence-r3-{}-{nonce}", std::process::id())))
+        }
+        fn query(&self) -> SideraProjectEvidenceQuery {
+            SideraProjectEvidenceQuery { library_directory: self.0.clone(), project_id: "project-a".to_string(),
+                query: String::new(), paper_id: None, limit: 2, cursor: None }
+        }
+        fn seed(&self) {
+            let connection = prepare_evidence_database(&self.0).unwrap();
+            for (id, project, paper, time, quote, envelope) in [
+                ("a", "project-a", "paper-a", 30, "Original alpha", false),
+                ("b", "project-a", "paper-b", 30, "原文 beta", true),
+                ("c", "project-a", "paper-a", 20, "Original gamma", false),
+                ("d", "project-b", "paper-a", 99, "Other project", false),
+            ] {
+                let anchor = serde_json::json!({"id":format!("anchor-{id}"),"documentVersionId":"v1",
+                    "documentSha256":"a".repeat(64),"pageIndex":0,"pageLabel":"1","sourceKind":"native",
+                    "startOffsetUtf16":0,"endOffsetUtf16":quote.encode_utf16().count(),"quote":quote,
+                    "quoteSha256":"b".repeat(64),"prefix":"","suffix":"",
+                    "rects":[{"x":0.1,"y":0.2,"width":0.4,"height":0.03}]});
+                let json = if envelope { serde_json::json!({"anchor":anchor.clone(),"canonicalBaseline":anchor}).to_string() }
+                    else { anchor.to_string() };
+                connection.execute("INSERT INTO saved_evidence VALUES(?1,?2,?3,'v1',?4,'Label','User note',?5,?6,'active',?7,?7)",
+                    params![id, project, paper, "a".repeat(64), json, format!("anchor-{id}"), time]).unwrap();
+            }
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // Only our fresh, uniquely owned test directory; never any user library/cache.
+            if self.0.parent() == Some(std::env::temp_dir().as_path())
+                && self.0.file_name().unwrap().to_string_lossy().starts_with("sidera-project-evidence-r3-") {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+    #[test]
+    fn missing_store_is_empty_without_creating_it() {
+        let fixture = Fixture::new();
+        assert!(query_project_saved_evidence(fixture.query()).unwrap().items.is_empty());
+        assert!(!fixture.0.exists());
+        assert!(get_project_saved_evidence(fixture.0.clone(), "project-a".into(), "none".into()).is_err());
+        assert!(!fixture.0.exists());
+    }
+    #[test]
+    fn project_keyset_pages_and_reads_do_not_write_records() {
+        let fixture = Fixture::new(); fixture.seed();
+        let before = fs::read(document_evidence_database_path(&fixture.0)).unwrap();
+        let first = query_project_saved_evidence(fixture.query()).unwrap();
+        assert_eq!(first.items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+        let mut query = fixture.query(); query.cursor = first.next_cursor;
+        let second = query_project_saved_evidence(query).unwrap();
+        assert_eq!(second.items[0].id, "c"); assert!(second.next_cursor.is_none());
+        assert_eq!(before, fs::read(document_evidence_database_path(&fixture.0)).unwrap());
+    }
+    #[test]
+    fn search_supports_envelopes_legacy_quotes_notes_and_paper_filter() {
+        let fixture = Fixture::new(); fixture.seed();
+        let mut query = fixture.query(); query.query = "原文".into();
+        assert_eq!(query_project_saved_evidence(query).unwrap().items[0].id, "b");
+        let mut query = fixture.query(); query.query = "GAMMA".into();
+        assert_eq!(query_project_saved_evidence(query).unwrap().items[0].id, "c");
+        let mut query = fixture.query(); query.query = "User note".into(); query.paper_id = Some("paper-b".into());
+        assert_eq!(query_project_saved_evidence(query).unwrap().items.len(), 1);
+    }
+    #[test]
+    fn malformed_rows_do_not_break_a_page_and_detail_cannot_cross_projects() {
+        let fixture = Fixture::new(); fixture.seed();
+        let connection = prepare_evidence_database(&fixture.0).unwrap();
+        connection.execute("UPDATE saved_evidence SET anchor_json='broken' WHERE id='a'", []).unwrap(); drop(connection);
+        let first = query_project_saved_evidence(fixture.query()).unwrap();
+        assert_eq!(first.items[0].anchor_state, "corrupt"); assert_eq!(first.items[1].anchor_state, "stored");
+        assert!(get_project_saved_evidence(fixture.0.clone(), "project-a".into(), "a".into()).is_err());
+        assert!(get_project_saved_evidence(fixture.0.clone(), "project-a".into(), "d".into()).is_err());
+        let detail = get_project_saved_evidence(fixture.0.clone(), "project-a".into(), "b".into()).unwrap();
+        assert_eq!(detail.anchor.quote, "原文 beta");
+        // No document/text fixture exists: project browse/detail must not resolve every saved anchor.
+        assert!(!fixture.0.join("Sidera").join("documents").exists());
+    }
+    #[test]
+    fn bounded_invalid_queries_fail_before_opening_store() {
+        let fixture = Fixture::new();
+        for limit in [0, 101] { let mut query = fixture.query(); query.limit = limit;
+            assert!(query_project_saved_evidence(query).is_err()); }
+        let mut query = fixture.query(); query.query = "文".repeat(201);
+        assert!(query_project_saved_evidence(query).is_err());
+        let mut query = fixture.query(); query.cursor = Some(SideraProjectEvidenceCursor { updated_at_ms: -1, id: "a".into() });
+        assert!(query_project_saved_evidence(query).is_err()); assert!(!fixture.0.exists());
+    }
+}
+
 pub fn list_document_saved_evidence(
     query: SideraDocumentEvidenceQuery,
 ) -> Result<Vec<SideraDocumentSavedEvidence>, String> {

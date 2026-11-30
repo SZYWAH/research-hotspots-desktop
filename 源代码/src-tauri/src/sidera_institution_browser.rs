@@ -332,7 +332,10 @@ fn emit_download(app: &AppHandle, record: &SideraInstitutionDownloadRecord) {
     let _ = app.emit(DOWNLOAD_EVENT, record);
 }
 
-fn shared_data_directory(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn shared_data_directory(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(environment) = crate::sidera_dev_acceptance::environment()? {
+        return environment.owned_directory("webview-institution");
+    }
     let directory = app
         .path()
         .app_local_data_dir()
@@ -385,6 +388,9 @@ fn clear_shared_browsing_data(app: &AppHandle, tab_labels: &[String]) -> Result<
 }
 
 fn download_root(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(environment) = crate::sidera_dev_acceptance::environment()? {
+        return environment.owned_directory("downloads");
+    }
     let directory = app
         .path()
         .app_local_data_dir()
@@ -523,6 +529,7 @@ fn browser_download_handler(
     inner: Arc<Mutex<SideraInstitutionBrowserRuntimeInner>>,
     tab_id: String,
     webview_label: String,
+    frozen_source: Option<(Option<SideraInstitutionBrowserContext>, Option<String>)>,
 ) -> impl Fn(Webview, DownloadEvent<'_>) -> bool + Send + Sync + 'static {
     move |_webview, event| match event {
         DownloadEvent::Requested { url, destination } => {
@@ -540,9 +547,9 @@ fn browser_download_handler(
                 let tab = guard.tabs.get(&tab_id);
                 (
                     id,
-                    tab.and_then(|tab| tab.context.clone()),
-                    tab.map(|tab| tab.title.clone())
-                        .filter(|value| !value.trim().is_empty()),
+                    frozen_source.as_ref().map(|value| value.0.clone()).unwrap_or_else(|| tab.and_then(|tab| tab.context.clone())),
+                    frozen_source.as_ref().map(|value| value.1.clone()).unwrap_or_else(|| tab.map(|tab| tab.title.clone())
+                        .filter(|value| !value.trim().is_empty())),
                 )
             };
             let folder = root.join(&id);
@@ -998,6 +1005,22 @@ fn create_managed_browser_popup(
     url: &Url,
     features: NewWindowFeatures,
 ) -> NewWindowResponse<tauri::Wry> {
+    let source = {
+        let guard = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tab = guard.tabs.get(opener_tab_id);
+        (tab.and_then(|tab| tab.context.clone()), tab.map(|tab| tab.title.clone()))
+    };
+    create_managed_browser_popup_with_source(app, inner, opener_tab_id, url, features, source)
+}
+
+fn create_managed_browser_popup_with_source(
+    app: &AppHandle,
+    inner: &Arc<Mutex<SideraInstitutionBrowserRuntimeInner>>,
+    opener_tab_id: &str,
+    url: &Url,
+    features: NewWindowFeatures,
+    source: (Option<SideraInstitutionBrowserContext>, Option<String>),
+) -> NewWindowResponse<tauri::Wry> {
     if !matches!(url.scheme(), "http" | "https" | "about") {
         return NewWindowResponse::Deny;
     }
@@ -1067,6 +1090,7 @@ fn create_managed_browser_popup(
     let nested_app = app.clone();
     let nested_inner = inner.clone();
     let nested_opener_tab_id = opener_tab_id.to_string();
+    let nested_source = source.clone();
     let page_app = app.clone();
     let page_inner = inner.clone();
     let page_popup_id = popup_id.clone();
@@ -1106,12 +1130,13 @@ fn create_managed_browser_popup(
             if classify_institution_popup(&target) == InstitutionPopupDisposition::AuthModal {
                 create_browser_auth_modal(&nested_app, &nested_inner, &target, nested_features)
             } else {
-                create_managed_browser_popup(
+                create_managed_browser_popup_with_source(
                     &nested_app,
                     &nested_inner,
                     &nested_opener_tab_id,
                     &target,
                     nested_features,
+                    nested_source.clone(),
                 )
             }
         })
@@ -1169,6 +1194,7 @@ fn create_managed_browser_popup(
             download_inner,
             opener_tab_id.to_string(),
             label.clone(),
+            Some(source),
         ));
     let builder = match bind_webview_window_owner(builder, &main_host) {
         Ok(builder) => builder,
@@ -1288,6 +1314,7 @@ fn create_browser_auth_modal(
                 download_inner,
                 "auth-modal".to_string(),
                 BROWSER_AUTH_WINDOW_LABEL.to_string(),
+                None,
             ));
     let builder = match bind_webview_window_owner(builder, &main_host) {
         Ok(builder) => builder,
@@ -1437,6 +1464,7 @@ async fn create_browser_tab(
             download_inner,
             download_tab_id,
             download_label,
+            None,
         ));
     let webview = window
         .add_child(

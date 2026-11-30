@@ -1,4 +1,5 @@
-export const MODELING_PREVIEW_PROTOCOL_VERSION = "sidera-modeling-preview-v1";
+export const MODELING_PREVIEW_LEGACY_PROTOCOL_VERSION = "sidera-modeling-preview-v1";
+export const MODELING_PREVIEW_PROTOCOL_VERSION = "sidera-modeling-preview-v1.1";
 export const MODELING_PREVIEW_EVENT_NAME = "sidera-semantic-modeling-preview-v1";
 export const MODELING_PREVIEW_UI_THROTTLE_MS = 150;
 
@@ -55,6 +56,15 @@ export type ModelingPreviewLayout = {
   z: number;
 };
 
+export type ModelingPreviewLayoutCheckpoint = {
+  id: number;
+  processed: number;
+  total: number;
+  provisional: boolean;
+  batchIndex: number;
+  batchCount: number;
+};
+
 export type ModelingPreviewLineage = {
   fromHotspotId: string;
   toHotspotId: string;
@@ -73,7 +83,7 @@ export type ModelingPreviewVersions = {
 };
 
 export type SemanticModelingPreviewEventV1 = {
-  protocolVersion: typeof MODELING_PREVIEW_PROTOCOL_VERSION;
+  protocolVersion: typeof MODELING_PREVIEW_PROTOCOL_VERSION | typeof MODELING_PREVIEW_LEGACY_PROTOCOL_VERSION;
   operationId: string;
   databaseIdentity: string;
   projectId: string;
@@ -91,6 +101,7 @@ export type SemanticModelingPreviewEventV1 = {
   hotspots: ModelingPreviewHotspot[];
   assignments: ModelingPreviewAssignment[];
   layouts: ModelingPreviewLayout[];
+  layoutCheckpoint?: ModelingPreviewLayoutCheckpoint | null;
   lineage: ModelingPreviewLineage[];
   snapshotId?: string | null;
   terminalReason?: string | null;
@@ -100,7 +111,18 @@ export type SemanticModelingPreviewEventV1 = {
 export type SemanticModelingPreviewSnapshotV1 = Omit<
   SemanticModelingPreviewEventV1,
   "kind" | "batch"
->;
+> & {
+  pendingLayoutCheckpoint?: {
+    checkpoint: ModelingPreviewLayoutCheckpoint;
+    receivedBatches: number[];
+    layouts: ModelingPreviewLayout[];
+  } | null;
+};
+
+function supportedProtocolVersion(version: string) {
+  return version === MODELING_PREVIEW_PROTOCOL_VERSION
+    || version === MODELING_PREVIEW_LEGACY_PROTOCOL_VERSION;
+}
 
 function mergeByKey<T>(current: T[], incoming: T[], key: (value: T) => string) {
   if (incoming.length === 0) return current;
@@ -121,7 +143,7 @@ export function reduceModelingPreview(
   event: SemanticModelingPreviewEventV1,
 ): SemanticModelingPreviewSnapshotV1 | null {
   if (
-    event.protocolVersion !== MODELING_PREVIEW_PROTOCOL_VERSION
+    !supportedProtocolVersion(event.protocolVersion)
     || !event.operationId
     || event.sequence <= 0
   ) return current;
@@ -159,12 +181,50 @@ export function reduceModelingPreview(
     };
   }
 
+  const nextBase = previewSnapshotFromEvent(event);
+  let layouts = current.layouts;
+  let layoutCheckpoint = current.layoutCheckpoint;
+  let pendingLayoutCheckpoint = current.pendingLayoutCheckpoint ?? null;
+  if (event.layoutCheckpoint) {
+    const checkpoint = event.layoutCheckpoint;
+    const completedId = current.layoutCheckpoint?.id ?? 0;
+    if (checkpoint.id > completedId && checkpoint.batchCount > 0 && checkpoint.batchIndex < checkpoint.batchCount) {
+      if (pendingLayoutCheckpoint?.checkpoint.id !== checkpoint.id) {
+        pendingLayoutCheckpoint = {
+          checkpoint,
+          receivedBatches: [],
+          layouts: [],
+        };
+      }
+      if (!pendingLayoutCheckpoint.receivedBatches.includes(checkpoint.batchIndex)) {
+        pendingLayoutCheckpoint = {
+          checkpoint,
+          receivedBatches: [...pendingLayoutCheckpoint.receivedBatches, checkpoint.batchIndex].sort((a, b) => a - b),
+          layouts: mergeByKey(
+            pendingLayoutCheckpoint.layouts,
+            event.layouts,
+            (layout) => `${layout.entityKind}:${layout.entityId}`,
+          ),
+        };
+      }
+      if (pendingLayoutCheckpoint.receivedBatches.length === checkpoint.batchCount) {
+        layouts = pendingLayoutCheckpoint.layouts;
+        layoutCheckpoint = checkpoint;
+        pendingLayoutCheckpoint = null;
+      }
+    }
+  } else if (event.layouts.length > 0) {
+    layouts = mergeByKey(current.layouts, event.layouts, (layout) => `${layout.entityKind}:${layout.entityId}`);
+  }
+
   return {
-    ...previewSnapshotFromEvent(event),
+    ...nextBase,
     papers: mergeByKey(current.papers, event.papers, (paper) => paper.paperId),
     hotspots: mergeByKey(current.hotspots, event.hotspots, (hotspot) => hotspot.hotspotId),
     assignments: mergeByKey(current.assignments, event.assignments, (assignment) => assignment.paperId),
-    layouts: mergeByKey(current.layouts, event.layouts, (layout) => `${layout.entityKind}:${layout.entityId}`),
+    layouts,
+    layoutCheckpoint,
+    pendingLayoutCheckpoint,
     lineage: mergeByKey(
       current.lineage,
       event.lineage,
@@ -177,6 +237,65 @@ export function isTerminalModelingPreview(
   preview: SemanticModelingPreviewSnapshotV1 | null | undefined,
 ) {
   return Boolean(preview && ["committed", "cancelled", "failed", "interrupted"].includes(preview.status));
+}
+
+function equalPreviewRecord(left: object | null | undefined, right: object | null | undefined) {
+  if (left === right || (!left && !right)) return true;
+  if (!left || !right) return false;
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const keys = Object.keys(leftRecord);
+  return keys.length === Object.keys(rightRecord).length
+    && keys.every((key) => Object.is(leftRecord[key], rightRecord[key]));
+}
+
+function sharePreviewEntities<T extends object>(
+  current: T[],
+  incoming: T[],
+  key: (value: T) => string,
+) {
+  if (current === incoming) return current;
+  if (current.length !== incoming.length) return incoming;
+  if (current.every((value, index) => equalPreviewRecord(value, incoming[index]))) return current;
+  const byKey = new Map(current.map((value) => [key(value), value]));
+  // Duplicate IDs are not interchangeable with a complete authoritative set.
+  if (byKey.size !== current.length || new Set(incoming.map(key)).size !== incoming.length) return incoming;
+  return incoming.every((value) => equalPreviewRecord(byKey.get(key(value)), value)) ? current : incoming;
+}
+
+function shareEquivalentPreviewSnapshot(
+  current: SemanticModelingPreviewSnapshotV1,
+  incoming: SemanticModelingPreviewSnapshotV1,
+) {
+  const papers = sharePreviewEntities(current.papers, incoming.papers, (value) => value.paperId);
+  const hotspots = sharePreviewEntities(current.hotspots, incoming.hotspots, (value) => value.hotspotId);
+  const assignments = sharePreviewEntities(current.assignments, incoming.assignments, (value) => value.paperId);
+  const layouts = sharePreviewEntities(current.layouts, incoming.layouts, (value) => `${value.entityKind}:${value.entityId}`);
+  const lineage = sharePreviewEntities(current.lineage, incoming.lineage, (value) => `${value.fromHotspotId}:${value.toHotspotId}:${value.relationType}`);
+  const counts = equalPreviewRecord(current.counts, incoming.counts) ? current.counts : incoming.counts;
+  const versions = equalPreviewRecord(current.versions, incoming.versions) ? current.versions : incoming.versions;
+  const layoutCheckpoint = equalPreviewRecord(current.layoutCheckpoint, incoming.layoutCheckpoint)
+    ? current.layoutCheckpoint
+    : incoming.layoutCheckpoint;
+  // The query contains complete layouts only. Do not discard an event batch
+  // already received for a newer, still incomplete checkpoint.
+  const pendingLayoutCheckpoint = !isTerminalModelingPreview(incoming)
+    && current.pendingLayoutCheckpoint
+    && current.pendingLayoutCheckpoint.checkpoint.id > (incoming.layoutCheckpoint?.id ?? 0)
+      ? current.pendingLayoutCheckpoint
+      : incoming.pendingLayoutCheckpoint ?? null;
+  const next = { ...incoming, papers, hotspots, assignments, layouts, lineage, counts, versions, layoutCheckpoint, pendingLayoutCheckpoint };
+  const unchanged = papers === current.papers && hotspots === current.hotspots
+    && assignments === current.assignments && layouts === current.layouts && lineage === current.lineage
+    && counts === current.counts && versions === current.versions && layoutCheckpoint === current.layoutCheckpoint
+    && (pendingLayoutCheckpoint ?? null) === (current.pendingLayoutCheckpoint ?? null)
+    && incoming.sequence === current.sequence && incoming.stage === current.stage
+    && incoming.status === current.status && incoming.temporary === current.temporary
+    && incoming.protocolVersion === current.protocolVersion
+    && (incoming.snapshotId ?? null) === (current.snapshotId ?? null)
+    && (incoming.terminalReason ?? null) === (current.terminalReason ?? null);
+  // A fresh query timestamp alone is not a new visual update.
+  return unchanged ? current : next;
 }
 
 export function selectNewerModelingPreview(
@@ -193,7 +312,15 @@ export function selectNewerModelingPreview(
   if (incoming.generation === current.generation
     && incoming.operationId === current.operationId
     && incoming.inputLibraryRevision === current.inputLibraryRevision
-    && incoming.sequence >= current.sequence) return incoming;
+    && incoming.sequence >= current.sequence) {
+    if (isTerminalModelingPreview(current)) {
+      // A run has exactly one terminal outcome. A late authority response may
+      // repair its entities, but must not replace that outcome or committed ID.
+      if (incoming.status !== current.status) return current;
+      if (current.snapshotId && incoming.snapshotId !== current.snapshotId) return current;
+    }
+    return shareEquivalentPreviewSnapshot(current, incoming);
+  }
   return current;
 }
 

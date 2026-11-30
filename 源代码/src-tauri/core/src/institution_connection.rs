@@ -215,6 +215,15 @@ impl InstitutionAuthCoordinator {
         true
     }
 
+    /// A newly proved login survives a later task-specific parent failure.
+    /// This is capability proof, not permission to release the waiting search.
+    pub fn remember_ready_proof(&mut self, token: &InstitutionConnectionToken) -> bool {
+        let Some(record) = self.current.as_mut() else { return false; };
+        if record_token(record) != *token || record.public.phase.is_terminal() { return false; }
+        record.previous_ready = true;
+        true
+    }
+
     pub fn claim_main_restore(&mut self, token: &InstitutionConnectionToken) -> bool {
         let Some(record) = self.current.as_mut() else {
             return false;

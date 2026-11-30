@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const MODELING_PREVIEW_PROTOCOL_VERSION: &str = "sidera-modeling-preview-v1";
+pub const MODELING_PREVIEW_LEGACY_PROTOCOL_VERSION: &str = "sidera-modeling-preview-v1";
+pub const MODELING_PREVIEW_PROTOCOL_VERSION: &str = "sidera-modeling-preview-v1.1";
 pub const MODELING_PREVIEW_EVENT_NAME: &str = "sidera-semantic-modeling-preview-v1";
 pub const MODELING_PREVIEW_SAMPLE_LIMIT: usize = 4_096;
 pub const MODELING_PREVIEW_BATCH_LIMIT: usize = 256;
@@ -93,6 +94,17 @@ pub struct ModelingPreviewLayout {
     pub z: f64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelingPreviewLayoutCheckpoint {
+    pub id: u64,
+    pub processed: usize,
+    pub total: usize,
+    pub provisional: bool,
+    pub batch_index: usize,
+    pub batch_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelingPreviewLineage {
@@ -129,6 +141,8 @@ pub struct SemanticModelingPreviewEventV1 {
     #[serde(default)]
     pub layouts: Vec<ModelingPreviewLayout>,
     #[serde(default)]
+    pub layout_checkpoint: Option<ModelingPreviewLayoutCheckpoint>,
+    #[serde(default)]
     pub lineage: Vec<ModelingPreviewLineage>,
     pub snapshot_id: Option<String>,
     pub terminal_reason: Option<String>,
@@ -154,6 +168,8 @@ pub struct SemanticModelingPreviewSnapshotV1 {
     pub hotspots: Vec<ModelingPreviewHotspot>,
     pub assignments: Vec<ModelingPreviewAssignment>,
     pub layouts: Vec<ModelingPreviewLayout>,
+    #[serde(default)]
+    pub layout_checkpoint: Option<ModelingPreviewLayoutCheckpoint>,
     pub lineage: Vec<ModelingPreviewLineage>,
     pub snapshot_id: Option<String>,
     pub terminal_reason: Option<String>,
@@ -167,13 +183,23 @@ pub struct ModelingPreviewReducer {
     hotspots: BTreeMap<String, ModelingPreviewHotspot>,
     assignments: BTreeMap<String, ModelingPreviewAssignment>,
     layouts: BTreeMap<String, ModelingPreviewLayout>,
+    pending_layout_checkpoint: Option<ModelingPreviewLayoutCheckpoint>,
+    pending_layouts: BTreeMap<String, ModelingPreviewLayout>,
+    pending_layout_batches: HashSet<usize>,
     lineage: BTreeMap<String, ModelingPreviewLineage>,
+}
+
+fn supported_protocol_version(version: &str) -> bool {
+    matches!(
+        version,
+        MODELING_PREVIEW_PROTOCOL_VERSION | MODELING_PREVIEW_LEGACY_PROTOCOL_VERSION
+    )
 }
 
 impl ModelingPreviewReducer {
     pub fn from_start(event: &SemanticModelingPreviewEventV1) -> Result<Self, String> {
         if event.kind != ModelingPreviewEventKind::Start
-            || event.protocol_version != MODELING_PREVIEW_PROTOCOL_VERSION
+            || !supported_protocol_version(&event.protocol_version)
             || event.sequence == 0
             || event.operation_id.trim().is_empty()
         {
@@ -196,6 +222,7 @@ impl ModelingPreviewReducer {
             hotspots: Vec::new(),
             assignments: Vec::new(),
             layouts: Vec::new(),
+            layout_checkpoint: None,
             lineage: Vec::new(),
             snapshot_id: event.snapshot_id.clone(),
             terminal_reason: event.terminal_reason.clone(),
@@ -207,6 +234,9 @@ impl ModelingPreviewReducer {
             hotspots: BTreeMap::new(),
             assignments: BTreeMap::new(),
             layouts: BTreeMap::new(),
+            pending_layout_checkpoint: None,
+            pending_layouts: BTreeMap::new(),
+            pending_layout_batches: HashSet::new(),
             lineage: BTreeMap::new(),
         };
         reducer.merge_payload(event);
@@ -217,7 +247,7 @@ impl ModelingPreviewReducer {
         if matches!(
             self.snapshot.status.as_str(),
             "committed" | "cancelled" | "failed" | "interrupted"
-        ) || event.protocol_version != MODELING_PREVIEW_PROTOCOL_VERSION
+        ) || event.protocol_version != self.snapshot.protocol_version
             || event.operation_id != self.snapshot.operation_id
             || event.database_identity != self.snapshot.database_identity
             || event.project_id != self.snapshot.project_id
@@ -280,11 +310,50 @@ impl ModelingPreviewReducer {
             self.assignments
                 .insert(assignment.paper_id.clone(), assignment.clone());
         }
-        for layout in &event.layouts {
-            self.layouts.insert(
-                format!("{}:{}", layout.entity_kind, layout.entity_id),
-                layout.clone(),
-            );
+        if let Some(checkpoint) = event.layout_checkpoint.as_ref() {
+            let completed_id = self
+                .snapshot
+                .layout_checkpoint
+                .as_ref()
+                .map(|value| value.id)
+                .unwrap_or(0);
+            let valid = checkpoint.id > completed_id
+                && checkpoint.batch_count > 0
+                && checkpoint.batch_index < checkpoint.batch_count;
+            if valid {
+                let pending_id = self
+                    .pending_layout_checkpoint
+                    .as_ref()
+                    .map(|value| value.id);
+                if pending_id != Some(checkpoint.id) {
+                    self.pending_layout_checkpoint = Some(checkpoint.clone());
+                    self.pending_layouts.clear();
+                    self.pending_layout_batches.clear();
+                }
+                if self.pending_layout_batches.insert(checkpoint.batch_index) {
+                    for layout in &event.layouts {
+                        self.pending_layouts.insert(
+                            format!("{}:{}", layout.entity_kind, layout.entity_id),
+                            layout.clone(),
+                        );
+                    }
+                }
+                if self.pending_layout_batches.len() == checkpoint.batch_count {
+                    self.layouts = std::mem::take(&mut self.pending_layouts);
+                    let mut completed = checkpoint.clone();
+                    completed.batch_index = completed.batch_count.saturating_sub(1);
+                    self.snapshot.layout_checkpoint = Some(completed);
+                    self.pending_layout_checkpoint = None;
+                    self.pending_layout_batches.clear();
+                }
+            }
+        } else {
+            for layout in &event.layouts {
+                self.layouts.insert(
+                    format!("{}:{}", layout.entity_kind, layout.entity_id),
+                    layout.clone(),
+                );
+            }
         }
         for lineage in &event.lineage {
             self.lineage.insert(
@@ -360,6 +429,7 @@ mod tests {
             hotspots: Vec::new(),
             assignments: Vec::new(),
             layouts: Vec::new(),
+            layout_checkpoint: None,
             lineage: Vec::new(),
             snapshot_id: None,
             terminal_reason: None,
@@ -439,6 +509,86 @@ mod tests {
             assert!(reducer.apply(&event(kind, sequence)));
         }
         assert_eq!(reducer.sequence(), 6);
+    }
+
+    #[test]
+    fn layout_checkpoints_publish_only_after_every_batch_arrives() {
+        let start = event(ModelingPreviewEventKind::Start, 1);
+        let mut reducer = ModelingPreviewReducer::from_start(&start).unwrap();
+        let mut first = event(ModelingPreviewEventKind::LayoutDelta, 2);
+        first.layouts.push(ModelingPreviewLayout {
+            entity_kind: "paper".into(),
+            entity_id: "paper-1".into(),
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        });
+        first.layout_checkpoint = Some(ModelingPreviewLayoutCheckpoint {
+            id: 1,
+            processed: 256,
+            total: 512,
+            provisional: true,
+            batch_index: 0,
+            batch_count: 2,
+        });
+        assert!(reducer.apply(&first));
+        assert!(reducer.snapshot().layouts.is_empty());
+        assert!(reducer.snapshot().layout_checkpoint.is_none());
+
+        let mut second = event(ModelingPreviewEventKind::LayoutDelta, 3);
+        second.layouts.push(ModelingPreviewLayout {
+            entity_kind: "hotspot".into(),
+            entity_id: "hotspot-1".into(),
+            x: 4.0,
+            y: 5.0,
+            z: 6.0,
+        });
+        second.layout_checkpoint = Some(ModelingPreviewLayoutCheckpoint {
+            batch_index: 1,
+            ..first.layout_checkpoint.clone().unwrap()
+        });
+        assert!(reducer.apply(&second));
+        let snapshot = reducer.snapshot();
+        assert_eq!(snapshot.layouts.len(), 2);
+        assert_eq!(
+            snapshot.layout_checkpoint.as_ref().map(|value| value.id),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn incomplete_new_checkpoint_preserves_the_last_complete_layout() {
+        let start = event(ModelingPreviewEventKind::Start, 1);
+        let mut reducer = ModelingPreviewReducer::from_start(&start).unwrap();
+        let mut legacy = event(ModelingPreviewEventKind::LayoutDelta, 2);
+        legacy.layouts.push(ModelingPreviewLayout {
+            entity_kind: "paper".into(),
+            entity_id: "paper-old".into(),
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+        });
+        assert!(reducer.apply(&legacy));
+        let mut incomplete = event(ModelingPreviewEventKind::LayoutDelta, 3);
+        incomplete.layouts.push(ModelingPreviewLayout {
+            entity_kind: "paper".into(),
+            entity_id: "paper-new".into(),
+            x: 9.0,
+            y: 9.0,
+            z: 9.0,
+        });
+        incomplete.layout_checkpoint = Some(ModelingPreviewLayoutCheckpoint {
+            id: 2,
+            processed: 512,
+            total: 768,
+            provisional: true,
+            batch_index: 1,
+            batch_count: 2,
+        });
+        assert!(reducer.apply(&incomplete));
+        let snapshot = reducer.snapshot();
+        assert_eq!(snapshot.layouts.len(), 1);
+        assert_eq!(snapshot.layouts[0].entity_id, "paper-old");
     }
 
     #[test]

@@ -1,0 +1,48 @@
+{
+  "schema": "sidera-galaxy-birth-nebula-assets-v1",
+  "status": "BLENDER_CPU_EMISSION_BAKED",
+  "source": "asset-work/galaxy-birth-nebula/bake_nebula_atlas.py",
+  "sourceSha256": "181fa42271f6c977289d5c67e68813ebb76924a481ffa5f31a80ddb6135aefbf",
+  "blenderVersion": "5.2.1 LTS",
+  "engine": "CYCLES",
+  "device": "CPU",
+  "threads": 2,
+  "samples": 4,
+  "colorSpace": "linear-data-no-color-space",
+  "channels": {
+    "r": "density",
+    "g": "bright-fiber-rim",
+    "b": "dark-lane-occlusion",
+    "a": "coverage"
+  },
+  "elapsedSeconds": 24.522,
+  "purpose": "Decorative non-semantic clouds only; never paper entities.",
+  "assets": [
+    {
+      "file": "nebula-atlas-a.png",
+      "width": 2048,
+      "height": 2048,
+      "bytes": 3360330,
+      "sha256": "712d68ec3bf4ad2fae1d8ad89011827a85d7a714edcc82927dd27cff3a21be09",
+      "tiles": [
+        0,
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "file": "nebula-atlas-b.png",
+      "width": 2048,
+      "height": 2048,
+      "bytes": 3415889,
+      "sha256": "c666b3fcbe0050c7844c023b751b8c7cb61657da57837034377b30beb53f037f",
+      "tiles": [
+        4,
+        5,
+        6,
+        7
+      ]
+    }
+  ]
+}

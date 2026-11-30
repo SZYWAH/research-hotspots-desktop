@@ -80,6 +80,13 @@ impl SideraDocumentResourceRegistry {
         Self::touch(&mut resources, token);
         Ok(descriptor)
     }
+
+    pub fn unregister(&self, token: &str) {
+        if let Ok(mut resources) = self.resources.lock() {
+            resources.resources.remove(token);
+            resources.least_recently_used.retain(|entry| entry != token);
+        }
+    }
 }
 
 pub fn document_resource_token(request: &Request<Vec<u8>>) -> Result<&str, String> {
@@ -225,6 +232,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn single_acquisition_unregister_is_idempotent_and_preserves_other_resources() {
+        let registry = SideraDocumentResourceRegistry::with_capacity(2);
+        registry.register(descriptor("reader-version")).unwrap();
+        registry.register(descriptor("staged-validation")).unwrap();
+        registry.unregister("staged-validation");
+        registry.unregister("staged-validation");
+        assert_eq!(registry.resolve("staged-validation").unwrap_err(), "SIDERA_DOCUMENT_RESOURCE_NOT_REGISTERED");
+        assert_eq!(registry.resolve("reader-version").unwrap().token, "reader-version");
+        registry.register(descriptor("next-validation")).unwrap();
+        assert_eq!(registry.resolve("reader-version").unwrap().token, "reader-version");
+    }
+
     fn header_value<'a>(response: &'a Response<Vec<u8>>, name: &str) -> &'a str {
         response
             .headers()
@@ -237,11 +257,13 @@ mod tests {
         assert_eq!(header_value(response, "access-control-allow-origin"), "*");
         assert_eq!(
             header_value(response, "access-control-allow-methods"),
-            "GET, HEAD, OPTIONS"
+            // The existing OCR upload route shares these headers. Staged PDF
+            // validation only uses GET/HEAD; this task adds no new HTTP method.
+            "GET, HEAD, POST, OPTIONS"
         );
         assert_eq!(
             header_value(response, "access-control-allow-headers"),
-            "Range"
+            "Range, Content-Type"
         );
         assert_eq!(
             header_value(response, "access-control-expose-headers"),

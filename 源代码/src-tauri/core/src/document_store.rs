@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -523,6 +524,31 @@ pub fn resolve_source_record_match(
     Ok(None)
 }
 
+/// The single-paper route has no vendor/title/URL fallback. Both ownership and
+/// the exact original search/source identity must agree before reading a file.
+pub fn resolve_exact_source_record_match(
+    input: SideraSourceRecordMatchInput,
+    source_record_id: &str,
+) -> Result<String, String> {
+    let library = open_library_read_only(&input.library_database)?;
+    let row = library.query_row(
+        "SELECT candidate_id,provenance_json FROM paper_source_records
+         WHERE id=?1 AND project_id=?2 AND paper_id=?3",
+        params![source_record_id, input.project_id, input.paper_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    ).optional().map_err(|_| "SIDERA_DOCUMENT_SOURCE_LOOKUP_FAILED".to_string())?
+        .ok_or_else(|| "SIDERA_DOCUMENT_SOURCE_NOT_OWNED".to_string())?;
+    let candidate = clean_match_value(input.search_candidate_id.as_deref())
+        .ok_or_else(|| "SIDERA_DOCUMENT_DOWNLOAD_SOURCE_MISSING".to_string())?;
+    let provenance = serde_json::from_str(&row.1).unwrap_or(serde_json::Value::Null);
+    if candidate != source_record_id && candidate != row.0
+        && !provenance_search_candidate_ids(&provenance).iter().any(|value| value.trim() == candidate)
+    {
+        return Err("SIDERA_DOCUMENT_DOWNLOAD_SOURCE_MISMATCH".to_string());
+    }
+    Ok(source_record_id.to_string())
+}
+
 fn safe_locator(value: Option<&str>) -> Option<String> {
     let raw = value?.trim();
     if raw.is_empty() {
@@ -574,6 +600,11 @@ fn sanitize_source_route(value: Option<&str>) -> Option<(String, String)> {
         || url.port().is_some_and(|port| port != 443)
     {
         return None;
+    }
+    if url.host_str() == Some(crate::whu_record_navigation::WHU_PRIMO_HOST) {
+        let target = crate::whu_record_navigation::validate_whu_record_reading_url(raw).ok()?;
+        url.set_query(None);
+        return Some((target.url, url.to_string()));
     }
     let safe_pairs = url
         .query_pairs()
@@ -716,6 +747,14 @@ fn read_and_validate_pdf(path: &Path) -> Result<(Vec<u8>, String), String> {
     Ok((bytes, hash))
 }
 
+pub fn validate_staged_pdf(path: &Path, expected_size: u64, expected_sha256: &str) -> Result<(), String> {
+    let (bytes, hash) = read_and_validate_pdf(path)?;
+    if bytes.len() as u64 != expected_size || hash != expected_sha256 {
+        return Err("SIDERA_DOCUMENT_DOWNLOAD_FILE_CHANGED".to_string());
+    }
+    Ok(())
+}
+
 fn store_blob(
     library_directory: &Path,
     sha256: &str,
@@ -839,6 +878,30 @@ pub fn record_acquisition_failure(
 pub fn ingest_document(
     input: SideraDocumentIngestInput,
 ) -> Result<SideraPaperDocumentSnapshot, String> {
+    ingest_document_with_guard(input, None, None)
+}
+
+pub fn ingest_document_verified(
+    input: SideraDocumentIngestInput,
+    expected_sha256: &str,
+    cancelled: &Mutex<bool>,
+) -> Result<SideraPaperDocumentSnapshot, String> {
+    ingest_document_with_guard(input, Some(expected_sha256), Some(cancelled))
+}
+
+fn acquisition_cancelled(cancelled: Option<&Mutex<bool>>) -> Result<(), String> {
+    if cancelled.is_some_and(|flag| *flag.lock().unwrap_or_else(|error| error.into_inner())) {
+        return Err("SIDERA_DOCUMENT_ACQUISITION_CANCELLED".to_string());
+    }
+    Ok(())
+}
+
+fn ingest_document_with_guard(
+    input: SideraDocumentIngestInput,
+    expected_sha256: Option<&str>,
+    cancelled: Option<&Mutex<bool>>,
+) -> Result<SideraPaperDocumentSnapshot, String> {
+    acquisition_cancelled(cancelled)?;
     let source_record_id = validate_paper_and_source(&input)?;
     let locator = safe_locator(input.safe_locator.as_deref());
     let (bytes, sha256) = match read_and_validate_pdf(&input.source_path) {
@@ -862,6 +925,10 @@ pub fn ingest_document(
             return Err(code);
         }
     };
+    acquisition_cancelled(cancelled)?;
+    if expected_sha256.is_some_and(|expected| expected != sha256) {
+        return Err("SIDERA_DOCUMENT_DOWNLOAD_FILE_CHANGED".to_string());
+    }
     let blob_path = store_blob(&input.library_directory, &sha256, &bytes, input.now_ms)?;
     let storage_rel_path = relative_blob_path(&input.library_directory, &blob_path)?;
     let document_id = stable_id("document", &[&input.project_id, &input.paper_id]);
@@ -926,9 +993,16 @@ pub fn ingest_document(
             ],
         )
         .map_err(|_| "SIDERA_DOCUMENT_ACQUISITION_WRITE_FAILED".to_string())?;
+    // Linearize cancellation with the final transaction. If cancellation wins,
+    // dropping the transaction rolls it back; an immutable staged blob is safe.
+    let commit_guard = cancelled.map(|flag| flag.lock().unwrap_or_else(|error| error.into_inner()));
+    if commit_guard.as_ref().is_some_and(|guard| **guard) {
+        return Err("SIDERA_DOCUMENT_ACQUISITION_CANCELLED".to_string());
+    }
     transaction
         .commit()
         .map_err(|_| "SIDERA_DOCUMENT_TRANSACTION_COMMIT_FAILED".to_string())?;
+    drop(commit_guard);
     paper_document_snapshot(SideraPaperDocumentQuery {
         library_database: Some(input.library_database),
         library_directory: input.library_directory,
@@ -1110,6 +1184,83 @@ mod tests {
             original_file_name: Some("local.pdf".to_string()),
             now_ms,
         }
+    }
+
+    #[test]
+    fn single_acquisition_exact_source_never_falls_back_to_provider_or_vendor() {
+        let (root, library) = fixture();
+        let query = SideraSourceRecordMatchInput {
+            library_database: library.clone(), project_id: "project-1".to_string(), paper_id: "paper-1".to_string(),
+            search_candidate_id: Some("source-1".to_string()), provider_record_id: Some("provider-1".to_string()),
+            canonical_locator: Some("https://example.org/record/1".to_string()), source_database: Some("Crossref".to_string()),
+        };
+        assert_eq!(resolve_exact_source_record_match(query.clone(), "source-1").unwrap(), "source-1");
+        assert_eq!(resolve_exact_source_record_match(SideraSourceRecordMatchInput {
+            search_candidate_id: Some("search-candidate-1".to_string()), ..query.clone()
+        }, "source-1").unwrap(), "source-1");
+        for candidate in [None, Some("wrong-candidate".to_string())] {
+            assert!(resolve_exact_source_record_match(SideraSourceRecordMatchInput {
+                search_candidate_id: candidate, ..query.clone()
+            }, "source-1").is_err());
+        }
+        for wrong in [SideraSourceRecordMatchInput { paper_id: "other-paper".to_string(), ..query.clone() },
+            SideraSourceRecordMatchInput { project_id: "other-project".to_string(), ..query.clone() }] {
+            assert_eq!(resolve_exact_source_record_match(wrong, "source-1").unwrap_err(), "SIDERA_DOCUMENT_SOURCE_NOT_OWNED");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_acquisition_hash_change_and_cancel_create_no_successful_version() {
+        let (root, library) = fixture();
+        let pdf = root.join("checked.pdf");
+        let bytes = b"%PDF-1.7\nfixture\n%%EOF";
+        fs::write(&pdf, bytes).unwrap();
+        let hash = sha256_hex(bytes);
+        validate_staged_pdf(&pdf, bytes.len() as u64, &hash).unwrap();
+        let cancelled = Mutex::new(true);
+        assert_eq!(ingest_document_verified(input(&root, &library, &pdf, 1), &hash, &cancelled).unwrap_err(), "SIDERA_DOCUMENT_ACQUISITION_CANCELLED");
+        *cancelled.lock().unwrap() = false;
+        fs::write(&pdf, b"%PDF-1.7\nchanged\n%%EOF").unwrap();
+        assert_eq!(validate_staged_pdf(&pdf, bytes.len() as u64, &hash).unwrap_err(), "SIDERA_DOCUMENT_DOWNLOAD_FILE_CHANGED");
+        assert_eq!(ingest_document_verified(input(&root, &library, &pdf, 2), &hash, &cancelled).unwrap_err(), "SIDERA_DOCUMENT_DOWNLOAD_FILE_CHANGED");
+        let empty = paper_document_snapshot(SideraPaperDocumentQuery {
+            library_database: Some(library.clone()), library_directory: root.clone(), project_id: "project-1".to_string(), paper_id: "paper-1".to_string(),
+        }).unwrap();
+        assert!(empty.versions.is_empty());
+        fs::write(&pdf, bytes).unwrap();
+        let first = ingest_document_verified(input(&root, &library, &pdf, 3), &hash, &cancelled).unwrap();
+        let duplicate = ingest_document_verified(input(&root, &library, &pdf, 4), &hash, &cancelled).unwrap();
+        assert_eq!(first.versions, duplicate.versions);
+        assert_eq!(duplicate.versions.len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_acquisition_rejects_disguised_and_oversize_staged_files() {
+        let (root, _) = fixture();
+        let html = root.join("login.pdf");
+        fs::write(&html, b"<html>authentication required</html>").unwrap();
+        assert_eq!(validate_staged_pdf(&html, 36, "not-a-hash").unwrap_err(), "SIDERA_DOCUMENT_NOT_PDF");
+        let large = root.join("oversize.pdf");
+        File::create(&large).unwrap().set_len(DOCUMENT_INGEST_MAX_BYTES + 1).unwrap();
+        assert_eq!(validate_staged_pdf(&large, DOCUMENT_INGEST_MAX_BYTES + 1, "not-a-hash").unwrap_err(), "SIDERA_DOCUMENT_SOURCE_SIZE_LIMIT_EXCEEDED");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_acquisition_whu_route_keeps_reading_parameters_and_rejects_rest() {
+        let page = "https://whu-primo.hosted.exlibrisgroup.com.cn/primo-explore/fulldisplay?docid=TN_fixture&context=PC&vid=fixture-view";
+        let route = Url::parse(&sanitize_source_route(Some(page)).unwrap().0).unwrap();
+        assert_eq!(route.path(), "/primo-explore/fulldisplay");
+        let parameters: std::collections::BTreeMap<_, _> = route.query_pairs().map(|(key, value)| (key.into_owned(), value.into_owned())).collect();
+        let expected: std::collections::BTreeMap<_, _> = Url::parse(page).unwrap().query_pairs().map(|(key, value)| (key.into_owned(), value.into_owned())).collect();
+        assert_eq!(parameters, expected);
+        for bad in [
+            "https://whu-primo.hosted.exlibrisgroup.com.cn/webservices/rest/primo-explore/v1/pnxs/fixture",
+            "https://whu-primo.hosted.exlibrisgroup.com.cn/primo-explore/fulldisplay?docid=x",
+            "https://whu-primo.hosted.exlibrisgroup.com.cn/primo-explore/fulldisplay?docid=x&vid=fixture&token=secret",
+        ] { assert!(sanitize_source_route(Some(bad)).is_none()); }
     }
 
     #[test]

@@ -1025,7 +1025,7 @@ mod tests {
             .unwrap();
             assert_eq!(hits.len(), 1);
             let segments = agent.read(vec![hits[0].segment_id.clone()]).unwrap();
-            assert_eq!(segments[0].source_kind, "ocr");
+            assert_eq!(segments.segments[0].source_kind, "ocr");
             let citations = agent
                 .finalize(vec![SideraDocumentAgentReferenceInput {
                     segment_id: hits[0].segment_id.clone(),

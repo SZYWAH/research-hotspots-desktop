@@ -179,6 +179,27 @@ export async function seedResearchDataIfEmpty() {
   }
 }
 
+/** Called only with the debug backend's marked, independent WebView profile. */
+export async function initializeDevAcceptanceProjects(info: { root: string; libraries: [string, string]; projectIds: [string, string] }) {
+  if (info.projectIds[0] !== "acceptance-project-a" || info.projectIds[1] !== "acceptance-project-b"
+    || !info.root || !info.libraries.every(Boolean)) throw new Error("SIDERA_ACCEPTANCE_PROFILE_INVALID");
+  const db = await getDb();
+  const existing = await db.getAll(PROJECT_STORE);
+  if (existing.some(project => !info.projectIds.includes(project.id))) throw new Error("SIDERA_ACCEPTANCE_PROFILE_NOT_EMPTY");
+  const transaction = db.transaction([PROJECT_STORE, META_STORE, SETTINGS_STORE], "readwrite");
+  const timestamp = nowIso();
+  for (const [index, id] of info.projectIds.entries()) {
+    if (existing.some(project => project.id === id)) continue;
+    await transaction.objectStore(PROJECT_STORE).put({ id, name: `独立验收项目 ${index === 0 ? "A" : "B"}`,
+      description: "仅含合成题录；不生成 V20，不复制个人 PDF 或模型配置。", createdAt: timestamp, updatedAt: timestamp });
+    await transaction.objectStore(SETTINGS_STORE).put({ ...defaultSettings(id), databaseDir: info.libraries[0],
+      dataDir: info.libraries[0], librarySetupCompleted: true, librarySetupMode: "existing", useEnvKey: false });
+  }
+  const meta = await transaction.objectStore(META_STORE).get("main");
+  if (!meta) await transaction.objectStore(META_STORE).put({ id: "main", activeProjectId: info.projectIds[0], updatedAt: timestamp });
+  await transaction.done;
+}
+
 export async function getProjects() {
   const db = await getDb();
   await ensureProjectState(db);

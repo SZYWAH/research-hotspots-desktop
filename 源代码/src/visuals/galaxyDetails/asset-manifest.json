@@ -1,0 +1,45 @@
+{
+  "schema": "sidera-galaxy-detailed-assets-v1",
+  "stage": "8-R0",
+  "assets": [
+    {
+      "id": "paper03-star",
+      "source": "Blender论文星体实验/tests/paper-03-scene/src/visual-review/paper03/assets/paper-star.glb",
+      "path": "paper03/assets/paper-star.glb",
+      "bytes": 13782368,
+      "sha256": "7c093555c21d68c59f73c2a7d483cea84a4b9dcfda86a7e44232acdc2b5774bb",
+      "schemaVersion": 3,
+      "meshCount": 1,
+      "embeddedTextureCount": 4,
+      "embeddedTextureSize": [2048, 1024],
+      "runtimeUse": "explicitly focused paper only"
+    },
+    {
+      "id": "solar05-surface-fields",
+      "source": "Blender论文星体实验/tests/solar-05-scene/src/visual-review/solar04/assets/surface-fields.png",
+      "path": "solar05/assets/surface-fields.png",
+      "bytes": 19808971,
+      "sha256": "76566f3ba027cee64e77dbfe2625126abff8cd2c7ce3bae3b1a2bfc3ef3eb3a8",
+      "size": [4096, 2048],
+      "runtimeUse": "selected hotspot center star surface field"
+    },
+    {
+      "id": "solar05-activity-fields",
+      "source": "Blender论文星体实验/tests/solar-05-scene/src/visual-review/solar04/assets/activity-fields.png",
+      "path": "solar05/assets/activity-fields.png",
+      "bytes": 1166360,
+      "sha256": "d6d4307f2ea88123b158d0fcedffec8556104da5f63196d6480da776f9cd021b",
+      "size": [4096, 2048],
+      "runtimeUse": "selected hotspot center star activity field"
+    },
+    {
+      "id": "solar05-activity-regions",
+      "source": "Blender论文星体实验/tests/solar-05-scene/src/visual-review/solar04/assets/activity.json",
+      "path": "solar05/assets/activity.json",
+      "bytes": 4204,
+      "sha256": "2c24776b49a615701da16407e46d8ba63150f7b310cb49d9b9a1e6dc96a5e68e",
+      "schema": "solar03-activity-v1",
+      "runtimeUse": "selected hotspot center star activity regions"
+    }
+  ]
+}

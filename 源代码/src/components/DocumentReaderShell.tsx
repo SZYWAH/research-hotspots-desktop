@@ -31,6 +31,7 @@ import {
   useState,
   type FormEvent,
 } from "react";
+import { flushSync } from "react-dom";
 
 import type {
   DocumentAnnotation,
@@ -59,8 +60,16 @@ import type {
   DocumentPdfHighlight,
   DocumentPdfSession,
 } from "../lib/documentPdfJsAdapter";
+import { highlightFillStyle } from "../lib/documentPdfJsAdapter";
 import { computeOcrSelectionRects } from "../lib/documentSelectionGeometry";
+import type { AgentReadingAction } from "../lib/agentReadingActions";
+import { resolveDocumentReadingAction, validateDocumentEvidenceTarget,
+  validateDocumentEvidenceText, withDocumentReadingDeadline, waitForDocumentEvidencePage,
+  scrollReaderViewportToEvidence, documentEvidencePresentation, type DocumentEvidencePresentation } from "../lib/documentEvidenceNavigation";
 import { WorkbenchSideSheet } from "./WorkbenchSideSheet";
+import { documentRenderIdentity } from "../lib/documentNativeTextPreparation";
+import { useDocumentNativeTextPreparation } from "./useDocumentNativeTextPreparation";
+import { observeDocumentViewportPages } from "../lib/documentViewportContinuity";
 
 import "./DocumentReaderShell.css";
 
@@ -94,6 +103,18 @@ export type DocumentReaderShellProps = DocumentReaderTarget & {
   onAskEvidence?: (prompt: string, scope: SideraReadingContextScope) => void;
   onStopEvidenceAnswer?: () => void;
   initialEvidenceAnchor?: DocumentEvidenceAnchor;
+  initialEvidenceSummary?: string;
+  evidenceNavigationNonce?: number;
+  presentation?: "standalone" | "agent-tool";
+  prepareNativeTextOnOpen?: boolean;
+  active?: boolean;
+  onUseResearchScope?: (scope: SideraReadingContextScope) => void;
+  onPrepareReadingAction?: (action: AgentReadingAction, scope: SideraReadingContextScope) => void;
+  readingActionOwnerKey?: string;
+  onVersionChange?: (versionId: string) => void;
+  initialReaderState?: DocumentReaderState;
+  onReaderStateChange?: (state: DocumentReaderState) => void;
+  onInitialAnchorHandled?: (nonce?: number) => void;
 };
 
 function clamp(value: number, minimum: number, maximum: number) {
@@ -395,6 +416,9 @@ type PdfPageCanvasProps = {
   scale: number;
   root: HTMLElement | null;
   highlights: DocumentPdfHighlight[];
+  requestedForNavigation?: boolean;
+  viewportRequested?: boolean;
+  active?: boolean;
   sourcePageText?: DocumentPageText;
   selection?: DocumentReaderMeasuredSelection;
   onNearViewport: (pageNumber: number) => void;
@@ -410,6 +434,9 @@ function PdfPageCanvas({
   scale,
   root,
   highlights,
+  requestedForNavigation = false,
+  viewportRequested = false,
+  active = true,
   sourcePageText,
   selection,
   onNearViewport,
@@ -418,55 +445,72 @@ function PdfPageCanvas({
   const frameRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
+  const paintTail = useRef<Promise<void> | undefined>(undefined);
   const [nearViewport, setNearViewport] = useState(pageNumber <= 2);
   const [renderError, setRenderError] = useState<string>();
   const [textLayerError, setTextLayerError] = useState<string>();
   const [renderedSize, setRenderedSize] = useState<{ width: number; height: number }>();
+  const [painted, setPainted] = useState<{ session: DocumentPdfSession; scale: number; pageNumber: number }>();
+  const shouldRender = nearViewport || requestedForNavigation || viewportRequested;
+  const paintReady = painted?.session === session && painted.scale === scale && painted.pageNumber === pageNumber;
 
   useEffect(() => {
     const frame = frameRef.current;
-    if (!frame || !root || typeof IntersectionObserver === "undefined") return undefined;
+    if (!active || !frame || !root || typeof IntersectionObserver === "undefined") return undefined;
     const observer = new IntersectionObserver(
       ([entry]) => setNearViewport(entry.isIntersecting),
       { root, rootMargin: "900px 0px" },
     );
     observer.observe(frame);
     return () => observer.disconnect();
-  }, [root]);
+  }, [root, active]);
 
   useEffect(() => {
-    if (nearViewport) onNearViewport(pageNumber);
-  }, [nearViewport, onNearViewport, pageNumber]);
+    if (active && shouldRender) onNearViewport(pageNumber);
+  }, [active, shouldRender, onNearViewport, pageNumber]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !nearViewport) {
-      if (canvas && canvas.width > 1) {
-        canvas.width = 1;
-        canvas.height = 1;
-      }
-      return undefined;
-    }
+    if (!active) return undefined; // Keep completed pixels while the tool is hidden.
     const controller = new AbortController();
+    if (!canvas || !shouldRender) {
+      const release = () => {
+        if (!controller.signal.aborted && canvas && canvas.width > 1) {
+          canvas.width = 1; canvas.height = 1;
+        }
+      };
+      if (paintTail.current) void paintTail.current.then(release); else release();
+      setPainted(undefined);
+      return () => controller.abort();
+    }
+    if (paintReady) return undefined;
     setRenderError(undefined);
     setRenderedSize(undefined);
-    void session.renderPage({
-      canvas,
-      pageNumber,
-      scale,
-      signal: controller.signal,
-      highlights,
-    }).then((size) => {
-      if (!controller.signal.aborted) setRenderedSize(size);
+    setPainted(undefined);
+    const start = () => {
+      if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+      return session.renderPage({ canvas, pageNumber, scale, signal: controller.signal });
+    };
+    // A cancelled PDF.js task may still be releasing this canvas. Do not start
+    // a new paint or clear its pixels until that task has actually settled.
+    const work = paintTail.current ? paintTail.current.then(start) : start();
+    const tail = work.then((size) => {
+      if (!controller.signal.aborted) {
+        setRenderedSize(size);
+        setPainted({ session, scale, pageNumber });
+      }
     }).catch((error) => {
-      if (!isAbortError(error)) setRenderError(readerErrorMessage(error, "页面渲染失败。"));
+      if (!controller.signal.aborted && !isAbortError(error)) setRenderError(readerErrorMessage(error, "页面渲染失败。"));
     });
+    paintTail.current = tail;
+    void tail.then(() => { if (paintTail.current === tail) paintTail.current = undefined; });
     return () => controller.abort();
-  }, [highlights, nearViewport, pageNumber, scale, session]);
+  }, [active, shouldRender, pageNumber, scale, session]);
 
   useEffect(() => {
     const textLayer = textLayerRef.current;
-    if (!textLayer || !nearViewport) {
+    if (!active) return undefined;
+    if (!textLayer || !shouldRender) {
       textLayer?.replaceChildren();
       return undefined;
     }
@@ -515,7 +559,7 @@ function PdfPageCanvas({
       controller.abort();
       textLayer.replaceChildren();
     };
-  }, [height, nearViewport, pageNumber, scale, session, sourcePageText, width]);
+  }, [active, height, shouldRender, pageNumber, scale, session, sourcePageText, width]);
 
   const effectiveWidth = renderedSize?.width ?? width * scale;
   const effectiveHeight = renderedSize?.height ?? height * scale;
@@ -535,11 +579,21 @@ function PdfPageCanvas({
       ref={frameRef}
       className="document-reader-page"
       data-reader-page={pageNumber}
+      data-reader-paint-state={!shouldRender ? "idle" : paintReady ? "ready" : renderError ? "failed" : "loading"}
       aria-label={`第 ${pageLabel} 页`}
       style={{ width: `${effectiveWidth}px`, height: `${effectiveHeight}px` }}
       onPointerUp={captureSelection}
     >
       <canvas ref={canvasRef} aria-hidden="true" />
+      {active && shouldRender && !paintReady && !renderError ?
+        <span className="document-reader-page__loading" role="status">正在绘制第 {pageLabel} 页…</span> : null}
+      <div className="document-reader-page__highlight-layer" aria-hidden="true">
+        {highlights.map((rect, index) => <span key={index} style={{
+          left: `${rect.x * 100}%`, top: `${rect.y * 100}%`,
+          width: `${rect.width * 100}%`, height: `${rect.height * 100}%`,
+          background: highlightFillStyle(rect.colorToken),
+        }} />)}
+      </div>
       <div
         ref={textLayerRef}
         className="document-reader-page__text-layer textLayer"
@@ -588,6 +642,18 @@ export function DocumentReaderShell({
   onAskEvidence,
   onStopEvidenceAnswer,
   initialEvidenceAnchor,
+  initialEvidenceSummary,
+  evidenceNavigationNonce,
+  presentation = "standalone",
+  prepareNativeTextOnOpen = false,
+  active = true,
+  onUseResearchScope,
+  onPrepareReadingAction,
+  readingActionOwnerKey,
+  onVersionChange,
+  initialReaderState,
+  onReaderStateChange,
+  onInitialAnchorHandled,
 }: DocumentReaderShellProps) {
   const target = useMemo<DocumentReaderTarget>(() => ({
     databaseDir,
@@ -595,6 +661,8 @@ export function DocumentReaderShell({
     paperId,
   }), [databaseDir, paperId, projectId]);
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const readerActiveRef = useRef(active); readerActiveRef.current = active;
+  const [viewportPages, setViewportPages] = useState<number[]>([]);
   const restoredRef = useRef(false);
   const mountedRef = useRef(true);
   const manifestRequestRef = useRef<{ sequence: number; controller?: AbortController }>({ sequence: 0 });
@@ -628,11 +696,29 @@ export function DocumentReaderShell({
   const selectionPointerActiveRef = useRef(false);
   const selectionBeforeAgentRef = useRef<DocumentReaderMeasuredSelection | undefined>(undefined);
   const restoredEvidenceAnchorIdRef = useRef<string | undefined>(undefined);
+  const handledEvidenceRequestRef = useRef<{ anchor: DocumentEvidenceAnchor; owner: string } | undefined>(undefined);
+  const localEvidenceOwnerRef = useRef<string | undefined>(undefined);
+  const initialReaderStateRef = useRef(initialReaderState);
+  const initialAnchorRef = useRef(initialEvidenceAnchor);
+  if (presentation === "agent-tool") initialAnchorRef.current = initialEvidenceAnchor;
+  const readerStateChangeRef = useRef(onReaderStateChange);
+  readerStateChangeRef.current = onReaderStateChange;
+  const initialAnchorHandledRef = useRef(onInitialAnchorHandled);
+  initialAnchorHandledRef.current = onInitialAnchorHandled;
+  const readingActionSequenceRef = useRef(0);
+  const readingActionControllerRef = useRef<AbortController | undefined>(undefined);
+  const readerPositionSequenceRef = useRef(0);
   const pageTextCacheRef = useRef<Map<string, Promise<DocumentPageText>>>(new Map());
   const [requestedVersionId, setRequestedVersionId] = useState(initialVersionId);
   const [manifest, setManifest] = useState<DocumentReaderManifest>();
+  const manifestRef = useRef(manifest);
+  const loadedManifestOwnerRef = useRef<{ target: DocumentReaderTarget; service: DocumentReaderService } | undefined>(undefined);
+  manifestRef.current = manifest;
+  const renderIdentity = documentRenderIdentity(target, manifest);
+  const [nativeTextRevision, setNativeTextRevision] = useState(0);
   const [manifestError, setManifestError] = useState<string>();
   const [session, setSession] = useState<DocumentPdfSession>();
+  const [sessionIdentity, setSessionIdentity] = useState("");
   const [sessionError, setSessionError] = useState<string>();
   const [rendererRevision, setRendererRevision] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
@@ -679,6 +765,21 @@ export function DocumentReaderShell({
   const [noteSelection, setNoteSelection] = useState<DocumentReaderMeasuredSelection>();
   const [noteDraft, setNoteDraft] = useState("");
   const [focusedEvidenceAnchor, setFocusedEvidenceAnchor] = useState<DocumentEvidenceAnchor>();
+  const [focusedEvidencePresentation, setFocusedEvidencePresentation] = useState<DocumentEvidencePresentation>();
+  const activeEvidencePresentation = focusedEvidencePresentation?.anchor === focusedEvidenceAnchor ? focusedEvidencePresentation : undefined;
+  const [readingActionBusy, setReadingActionBusy] = useState(false);
+  const [readingActionError, setReadingActionError] = useState<string>();
+  const [initialEvidenceError, setInitialEvidenceError] = useState<string>();
+  const [initialEvidenceBusy, setInitialEvidenceBusy] = useState(false);
+  const [initialEvidenceRetry, setInitialEvidenceRetry] = useState(0);
+  const [localEvidenceAnchor, setLocalEvidenceAnchor] = useState<DocumentEvidenceAnchor>();
+  const [evidenceNavigationPage, setEvidenceNavigationPage] = useState<number>();
+  const evidenceNavigationOwner = JSON.stringify([readingActionOwnerKey, evidenceNavigationNonce]);
+  const activeLocalEvidenceAnchor = localEvidenceOwnerRef.current === evidenceNavigationOwner ? localEvidenceAnchor : undefined;
+  const navigationAnchor = presentation === "agent-tool" ? activeLocalEvidenceAnchor ?? initialEvidenceAnchor : initialEvidenceAnchor;
+  const latestEvidenceRequestRef = useRef({ anchor: navigationAnchor, owner: evidenceNavigationOwner });
+  latestEvidenceRequestRef.current = { anchor: navigationAnchor, owner: evidenceNavigationOwner };
+  const [readerRestoreRevision, setReaderRestoreRevision] = useState(0);
   const [agentOpen, setAgentOpen] = useState(false);
   const [agentScope, setAgentScope] = useState<SideraReadingContextScope>();
   const [agentDraft, setAgentDraft] = useState("");
@@ -686,12 +787,51 @@ export function DocumentReaderShell({
   const noteSaveBusy = selectionAction === "note"
     || (editingAnnotation !== undefined && evidenceMutationId === editingAnnotation.id);
   const activeVersionId = manifest?.documentVersionId;
+  const nativeText = useDocumentNativeTextPreparation({
+    enabled: prepareNativeTextOnOpen && presentation === "agent-tool" && Boolean(session)
+      && sessionIdentity === renderIdentity,
+    active,
+    ownerKey: readingActionOwnerKey, target, manifest, service,
+    onPrepared: (nextManifest, snapshot) => {
+      pageTextCacheRef.current.clear();
+      setManifest(nextManifest); setParseSnapshot(snapshot);
+      setNativeTextRevision((value) => value + 1);
+    },
+  });
+  const nativeTextPreparing = prepareNativeTextOnOpen && nativeText.state === "preparing";
+  const hasCurrentPageText = Boolean(manifest?.pages.find((page) => page.pageNumber === currentPage)?.textAvailable
+    || activeOcrPageText?.text);
+  const nativeTextLabel = nativeText.state === "preparing" ? "准备阅读文字"
+    : nativeText.state === "failed" ? "文字准备失败"
+      : nativeText.state === "cancelled" ? "已取消"
+        : nativeText.state === "no-text" || (nativeText.state === "ready" && !hasCurrentPageText) ? "本页无文字"
+          : nativeText.state === "ready" ? "文字已就绪" : "等待阅读载入";
+  useEffect(() => {
+    if (active) return;
+    readingActionSequenceRef.current += 1;
+    readingActionControllerRef.current?.abort(); readingActionControllerRef.current = undefined;
+    searchSequenceRef.current += 1; searchAbortRef.current?.abort();
+    setReadingActionBusy(false); setSearchBusy(false); setInitialEvidenceBusy(false);
+    setMeasuredSelection(undefined);
+    void flushReaderStateRef.current();
+  }, [active]);
+  useEffect(() => {
+    readingActionSequenceRef.current += 1;
+    readingActionControllerRef.current?.abort(); readingActionControllerRef.current = undefined;
+    setReadingActionBusy(false); setReadingActionError(undefined);
+    setInitialEvidenceBusy(false); setInitialEvidenceError(undefined);
+    setLocalEvidenceAnchor(undefined); setFocusedEvidenceAnchor(undefined); setFocusedEvidencePresentation(undefined); setEvidenceNavigationPage(undefined);
+  }, [readingActionOwnerKey]);
+  const versionChangeRef = useRef(onVersionChange);
+  versionChangeRef.current = onVersionChange;
+  useEffect(() => { if (activeVersionId) versionChangeRef.current?.(activeVersionId); }, [activeVersionId]);
   const activeParseState = parseSnapshot?.state ?? manifest?.parseState;
-  const hasSearchableDocumentText = activeParseState === "ready"
+  const hasSearchableDocumentText = !nativeTextPreparing && (activeParseState === "ready"
     || (activeParseState === "needs-ocr"
       && (activeOcrPageText?.sourceKind === "ocr"
         || ocrSnapshot?.state === "ready"
-        || indexSnapshot?.state === "ready"));
+        || indexSnapshot?.state === "ready"))
+    || (prepareNativeTextOnOpen && nativeText.state === "ready"));
   const pageCount = Math.max(1, session?.pageCount ?? manifest?.pageCount ?? 1);
   const recommendedOcrPages = useMemo(() => (
     manifest?.pages
@@ -805,6 +945,9 @@ export function DocumentReaderShell({
     setEvidenceBusy(false);
     setEvidenceError(undefined);
     setSessionError(undefined);
+    setFocusedEvidenceAnchor(undefined); setInitialEvidenceBusy(false); setInitialEvidenceError(undefined);
+    setEvidenceNavigationPage(undefined); handledEvidenceRequestRef.current = undefined;
+    setLocalEvidenceAnchor(undefined); localEvidenceOwnerRef.current = undefined;
     const ownsRequest = () => (
       mountedRef.current
       && !controller.signal.aborted
@@ -833,13 +976,21 @@ export function DocumentReaderShell({
             )
           : undefined;
         if (!ownsRequest()) return;
-        const pendingRestore: DocumentReaderState = restored ?? {
+        const resume = initialReaderStateRef.current;
+        const pendingRestore: DocumentReaderState = resume?.documentVersionId === nextManifest.documentVersionId ? { ...resume } : restored ? { ...restored } : {
           documentVersionId: nextManifest.documentVersionId,
           pageNumber: 1,
           scrollOffset: 0,
           scale: 1,
           updatedAtMs: Date.now(),
         };
+        initialReaderStateRef.current = undefined;
+        const requestedAnchor = initialAnchorRef.current;
+        if (presentation !== "agent-tool" && requestedAnchor?.documentVersionId === nextManifest.documentVersionId) {
+          pendingRestore.pageNumber = requestedAnchor.pageIndex + 1;
+          pendingRestore.scrollOffset = 0;
+          initialAnchorRef.current = undefined;
+        }
         pendingRestoreRef.current = pendingRestore;
         setRequestedVersionId(nextManifest.documentVersionId);
         setCurrentPage(Math.max(1, pendingRestore.pageNumber));
@@ -847,8 +998,9 @@ export function DocumentReaderShell({
         setScale(clamp(pendingRestore.scale, MIN_SCALE, MAX_SCALE));
         setScrollOffset(Math.max(0, pendingRestore.scrollOffset));
         setParseSnapshot(restoredParse);
+        loadedManifestOwnerRef.current = { target, service };
         setManifest(nextManifest);
-        if (restoredParseState === "queued" || restoredParseState === "running") {
+        if (!prepareNativeTextOnOpen && (restoredParseState === "queued" || restoredParseState === "running")) {
           try {
             const attached = await service.startParse({
               ...target,
@@ -875,9 +1027,13 @@ export function DocumentReaderShell({
         }
       }
     })();
-  }, [onNotice, service, target]);
+  }, [onNotice, prepareNativeTextOnOpen, service, target]);
 
   useEffect(() => {
+    // A version selected inside this reader has already been loaded. The parent
+    // merely records that choice; it must not reopen the same PDF a second time.
+    if (loadedManifestOwnerRef.current?.target === target && loadedManifestOwnerRef.current.service === service
+      && manifestRef.current?.documentVersionId === initialVersionId) return undefined;
     loadManifest(initialVersionId);
     return undefined;
     // The target identity owns initial loading; version changes call loadManifest explicitly.
@@ -885,21 +1041,25 @@ export function DocumentReaderShell({
   }, [databaseDir, initialVersionId, paperId, projectId, service]);
 
   useEffect(() => {
-    if (!manifest) {
+    const renderManifest = manifestRef.current;
+    if (!renderManifest) {
       setSession(undefined);
+      setSessionIdentity("");
       setSessionError(undefined);
       return undefined;
     }
     if (!pdfAdapter) {
       setSession(undefined);
+      setSessionIdentity("");
       setSessionError("SIDERA_DOCUMENT_PDFJS_ADAPTER_UNAVAILABLE");
       return undefined;
     }
     const controller = new AbortController();
     let opened: DocumentPdfSession | undefined;
     setSession(undefined);
+    setSessionIdentity("");
     setSessionError(undefined);
-    void pdfAdapter.open(manifest, controller.signal)
+    void pdfAdapter.open(renderManifest, controller.signal)
       .then((nextSession) => {
         if (controller.signal.aborted) {
           void nextSession.destroy();
@@ -907,15 +1067,16 @@ export function DocumentReaderShell({
         }
         opened = nextSession;
         setSession(nextSession);
+        setSessionIdentity(renderIdentity);
       })
       .catch((error) => {
-        if (!isAbortError(error)) setSessionError(readerErrorMessage(error, "PDF 渲染器初始化失败。"));
+        if (!controller.signal.aborted && !isAbortError(error)) setSessionError(readerErrorMessage(error, "PDF 渲染器初始化失败。"));
       });
     return () => {
       controller.abort();
       if (opened) void opened.destroy();
     };
-  }, [manifest, pdfAdapter, rendererRevision]);
+  }, [renderIdentity, pdfAdapter, rendererRevision]);
 
   const flushReaderState = useCallback(async () => {
     if (readerStateSaveTimerRef.current !== undefined) {
@@ -960,6 +1121,7 @@ export function DocumentReaderShell({
         updatedAtMs: Date.now(),
       },
     };
+    readerStateChangeRef.current?.(latestReaderStateRef.current.state);
     if (readerStateSaveTimerRef.current !== undefined) {
       window.clearTimeout(readerStateSaveTimerRef.current);
     }
@@ -980,7 +1142,7 @@ export function DocumentReaderShell({
   }, [databaseDir, flushReaderState, paperId, projectId, service]);
 
   useEffect(() => {
-    if (!parseSnapshot?.runId || (parseSnapshot.state !== "queued" && parseSnapshot.state !== "running")) {
+    if (prepareNativeTextOnOpen || !parseSnapshot?.runId || (parseSnapshot.state !== "queued" && parseSnapshot.state !== "running")) {
       return undefined;
     }
     const controller = new AbortController();
@@ -1021,7 +1183,7 @@ export function DocumentReaderShell({
       controller.abort();
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [activeVersionId, flushReaderState, loadManifest, onNotice, parseSnapshot?.runId, parseSnapshot?.state, service, target]);
+  }, [activeVersionId, flushReaderState, loadManifest, onNotice, parseSnapshot?.runId, parseSnapshot?.state, prepareNativeTextOnOpen, service, target]);
 
   useEffect(() => {
     if (!activeVersionId || !service.currentIndex) return undefined;
@@ -1038,6 +1200,7 @@ export function DocumentReaderShell({
         setIndexSnapshot(current);
         if (
           (current.state === "queued" || current.state === "running")
+          && !prepareNativeTextOnOpen
           && service.startIndex
         ) {
           const attached = await service.startIndex({
@@ -1058,7 +1221,7 @@ export function DocumentReaderShell({
         }
       });
     return () => controller.abort();
-  }, [activeVersionId, service, target]);
+  }, [activeVersionId, prepareNativeTextOnOpen, service, target]);
 
   useEffect(() => {
     if (
@@ -1110,6 +1273,14 @@ export function DocumentReaderShell({
 
   useEffect(() => {
     pageTextCacheRef.current.clear();
+    readingActionSequenceRef.current += 1;
+    readingActionControllerRef.current?.abort();
+    readingActionControllerRef.current = undefined;
+    setReadingActionBusy(false);
+    setReadingActionError(undefined);
+    setInitialEvidenceBusy(false);
+    setInitialEvidenceError(undefined);
+    setLocalEvidenceAnchor(undefined);
     setMeasuredSelection(undefined);
     setNoteSelection(undefined);
     setNoteDraft("");
@@ -1300,7 +1471,7 @@ export function DocumentReaderShell({
       }
     });
     return () => controller.abort();
-  }, [activeVersionId, currentPage, evidenceOpen, service, target]);
+  }, [activeVersionId, currentPage, evidenceOpen, nativeTextRevision, service, target]);
 
   useEffect(() => {
     if (!activeVersionId) return undefined;
@@ -1333,7 +1504,7 @@ export function DocumentReaderShell({
       if (evidenceOpen) setOcrError(readerErrorMessage(error, "当前页文字来源读取失败。"));
     });
     return () => controller.abort();
-  }, [activeVersionId, currentPage, evidenceOpen, service, target]);
+  }, [activeVersionId, currentPage, evidenceOpen, nativeTextRevision, service, target]);
 
   useEffect(() => {
     if (
@@ -1393,13 +1564,18 @@ export function DocumentReaderShell({
 
   const updatePageFromViewport = () => {
     const viewport = viewportRef.current;
-    if (!viewport) return;
+    if (!viewport || !readerActiveRef.current || viewport.clientHeight <= 0) return;
     const pageElements = Array.from(viewport.querySelectorAll<HTMLElement>("[data-reader-page]"));
     const viewportTop = viewport.getBoundingClientRect().top;
     let nearest = currentPage;
     let nearestDistance = Number.POSITIVE_INFINITY;
     for (const page of pageElements) {
-      const distance = Math.abs(page.getBoundingClientRect().top - viewportTop - 12);
+      const bounds = page.getBoundingClientRect();
+      // A footer citation is still on this page, even when the next page's
+      // top is closer. Preserve the standalone reader's existing policy.
+      const distance = presentation === "agent-tool"
+        ? Math.max(bounds.top - viewportTop - 12, viewportTop + 12 - bounds.bottom, 0)
+        : Math.abs(bounds.top - viewportTop - 12);
       if (distance < nearestDistance) {
         nearestDistance = distance;
         nearest = Number(page.dataset.readerPage) || nearest;
@@ -1431,6 +1607,8 @@ export function DocumentReaderShell({
       manifestRequestRef.current.controller?.abort();
       manifestRequestRef.current.controller = undefined;
       if (scrollFrameRef.current !== undefined) window.cancelAnimationFrame(scrollFrameRef.current);
+      readingActionSequenceRef.current += 1;
+      readingActionControllerRef.current?.abort();
       searchAbortRef.current?.abort();
       window.removeEventListener("pagehide", handlePageHide);
       void flushReaderStateRef.current();
@@ -1438,25 +1616,82 @@ export function DocumentReaderShell({
   }, []);
 
   const goToPage = useCallback((requested: number) => {
+    if (presentation === "agent-tool") readerPositionSequenceRef.current += 1;
     const next = clamp(Math.round(requested), 1, pageCount);
     setCurrentPage(next);
     setPageDraft(String(next));
     const viewport = viewportRef.current;
     if (viewport) scrollReaderViewportToPage(viewport, next, "smooth");
-  }, [pageCount]);
+  }, [pageCount, presentation]);
 
   useEffect(() => {
-    if (!initialEvidenceAnchor || !session || !activeVersionId) return undefined;
-    if (initialEvidenceAnchor.documentVersionId !== activeVersionId) return undefined;
-    if (initialEvidenceAnchor.pageIndex >= pageCount) return undefined;
-    if (restoredEvidenceAnchorIdRef.current === initialEvidenceAnchor.id) return undefined;
-    restoredEvidenceAnchorIdRef.current = initialEvidenceAnchor.id;
-    setFocusedEvidenceAnchor(initialEvidenceAnchor);
+    const anchorToLocate = navigationAnchor;
+    if (!active || !anchorToLocate || !session || !activeVersionId) {
+      if (presentation === "agent-tool") setInitialEvidenceBusy(false);
+      return undefined;
+    }
+    if (presentation === "agent-tool") {
+      if (nativeTextPreparing) return undefined;
+      if (!manifest || pendingRestoreRef.current) return undefined;
+      if (handledEvidenceRequestRef.current?.anchor === anchorToLocate
+        && handledEvidenceRequestRef.current.owner === evidenceNavigationOwner) return undefined;
+      let disposed = false;
+      let frame = 0;
+      const controller = new AbortController();
+      const epoch = versionEpochRef.current;
+      const requestOwner = evidenceNavigationOwner;
+      const requestNonce = evidenceNavigationNonce;
+      const handled = initialAnchorHandledRef.current;
+      const isCurrent = () => !disposed && readerActiveRef.current && mountedRef.current && versionEpochRef.current === epoch
+        && latestEvidenceRequestRef.current.anchor === anchorToLocate
+        && latestEvidenceRequestRef.current.owner === requestOwner;
+      setInitialEvidenceBusy(true); setInitialEvidenceError(undefined);
+      void withDocumentReadingDeadline(async (signal) => {
+        if (!isCurrent()) throw new DOMException("已取消", "AbortError");
+        validateDocumentEvidenceTarget(target, manifest, pageCount, anchorToLocate);
+        setEvidenceNavigationPage(anchorToLocate.pageIndex + 1);
+        const text = await ensurePageText(anchorToLocate.pageIndex + 1);
+        const anchor = await validateDocumentEvidenceText(anchorToLocate, text);
+        const display = documentEvidencePresentation(anchor, text, activeLocalEvidenceAnchor ? undefined : initialEvidenceSummary);
+        if (isCurrent()) await waitForDocumentEvidencePage(viewportRef.current, anchor.pageIndex + 1, signal);
+        return display;
+      }, controller).then((display) => {
+        const anchor = display.anchor;
+        if (!isCurrent()) return;
+        frame = window.requestAnimationFrame(() => {
+          if (!isCurrent()) return;
+          const viewport = viewportRef.current;
+          if (!viewport?.querySelector(`[data-reader-page="${anchor.pageIndex + 1}"][data-reader-paint-state="ready"]`)) {
+            setInitialEvidenceBusy(false); setInitialEvidenceError("引用页面尚未就绪，请重试同一引用。"); return;
+          }
+          readerPositionSequenceRef.current += 1;
+          flushSync(() => {
+            setCurrentPage(anchor.pageIndex + 1); setPageDraft(String(anchor.pageIndex + 1));
+            setFocusedEvidenceAnchor(anchor); setFocusedEvidencePresentation(display); setInitialEvidenceBusy(false);
+          });
+          scrollReaderViewportToEvidence(viewport, anchor, display.focusRect);
+          handledEvidenceRequestRef.current = { anchor: anchorToLocate, owner: requestOwner };
+          if (!activeLocalEvidenceAnchor) handled?.(requestNonce);
+        });
+      }).catch((error) => {
+        if (!isCurrent()) return;
+        setInitialEvidenceBusy(false); setInitialEvidenceError(readerErrorMessage(error, "引用校验失败，请重试同一引用。"));
+      });
+      return () => { disposed = true; controller.abort(); if (frame) window.cancelAnimationFrame(frame); };
+    }
+    if (anchorToLocate.documentVersionId !== activeVersionId) return undefined;
+    if (anchorToLocate.pageIndex >= pageCount) return undefined;
+    if (restoredEvidenceAnchorIdRef.current === anchorToLocate.id) return undefined;
+    restoredEvidenceAnchorIdRef.current = anchorToLocate.id;
+    setFocusedEvidenceAnchor(anchorToLocate);
     const frame = window.requestAnimationFrame(() => {
-      goToPage(initialEvidenceAnchor.pageIndex + 1);
+      goToPage(anchorToLocate.pageIndex + 1);
+      initialAnchorHandledRef.current?.();
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [activeVersionId, goToPage, initialEvidenceAnchor, pageCount, session]);
+  }, [activeVersionId, goToPage, navigationAnchor, pageCount, session, manifest, evidenceNavigationOwner,
+    evidenceNavigationNonce, activeLocalEvidenceAnchor, presentation, nativeTextPreparing, ensurePageText,
+    target, initialEvidenceSummary, initialEvidenceRetry, readerRestoreRevision, active]);
 
   const submitPage = (event?: FormEvent) => {
     event?.preventDefault();
@@ -1772,6 +2007,40 @@ export function DocumentReaderShell({
     return evidenceAnchorFromSelection(selection, pageText);
   }, [ensurePageText]);
 
+  const prepareReadingAction = useCallback(async (action: AgentReadingAction) => {
+    if (!readerActiveRef.current || presentation !== "agent-tool" || !onPrepareReadingAction || !activeVersionId) return;
+    if (nativeTextPreparing) { setReadingActionError("请等待阅读文字准备完成，或先停止本次准备。"); return; }
+    const selection = measuredSelection ? structuredClone(measuredSelection) : undefined;
+    if (action !== "summarize-page" && !selection) return;
+    const versionId = activeVersionId, pageIndex = currentPage - 1;
+    const epoch = versionEpochRef.current, sequence = ++readingActionSequenceRef.current;
+    readingActionControllerRef.current?.abort();
+    const controller = new AbortController(); readingActionControllerRef.current = controller;
+    const ownsRequest = () => readerActiveRef.current && mountedRef.current && versionEpochRef.current === epoch
+      && readingActionSequenceRef.current === sequence;
+    const isCurrent = () => ownsRequest() && !controller.signal.aborted;
+    setReadingActionBusy(true); setReadingActionError(undefined);
+    try {
+      const scope = await withDocumentReadingDeadline(async (signal) => {
+        const anchor = action === "summarize-page" ? undefined : await resolveSelectionAnchor(selection!);
+        if (!isCurrent()) return null;
+        const frozenScope: SideraReadingContextScope = { kind: anchor ? "selected-anchor" : "current-page",
+          paperId, documentVersionId: versionId, pageIndex: anchor?.pageIndex ?? pageIndex, ...(anchor ? { anchor } : {}) };
+        return resolveDocumentReadingAction(action, frozenScope, (index) => service.loadPageText({ ...target,
+          versionId, pageIndex: index }, signal), isCurrent);
+      }, controller);
+      if (scope && isCurrent()) {
+        setEvidenceOpen(false); setMeasuredSelection(undefined); clearNativeTextSelection();
+        onPrepareReadingAction(action, scope);
+      }
+    } catch (error) {
+      if (ownsRequest() && !isAbortError(error)) setReadingActionError(readerErrorMessage(error, "无法准备阅读问题，请重新选择原文。"));
+    } finally {
+      if (ownsRequest()) { setReadingActionBusy(false); readingActionControllerRef.current = undefined; }
+    }
+  }, [presentation, onPrepareReadingAction, activeVersionId, measuredSelection, currentPage,
+    paperId, resolveSelectionAnchor, nativeTextPreparing, service, target]);
+
   const finishSelectionAction = useCallback((anchor?: DocumentEvidenceAnchor) => {
     if (anchor) setFocusedEvidenceAnchor(anchor);
     setMeasuredSelection(undefined);
@@ -1965,20 +2234,27 @@ export function DocumentReaderShell({
   }, [activeVersionId, beginAnnotationMutationSequence, editingAnnotation, evidenceMutationId, noteDraft, onNotice, selectionAction, service, settleAnnotationMutationSequence, target]);
 
   const focusEvidenceAnchor = useCallback((anchor: DocumentEvidenceAnchor) => {
+    if (presentation === "agent-tool") {
+      const frozen = structuredClone(anchor);
+      localEvidenceOwnerRef.current = evidenceNavigationOwner;
+      latestEvidenceRequestRef.current = { anchor: frozen, owner: evidenceNavigationOwner };
+      setLocalEvidenceAnchor(frozen); setEvidenceOpen(false); return;
+    }
     setFocusedEvidenceAnchor(anchor);
     setEvidenceOpen(false);
     window.requestAnimationFrame(() => goToPage(anchor.pageIndex + 1));
-  }, [goToPage]);
+  }, [goToPage, presentation, evidenceNavigationOwner]);
 
   const openEvidenceAgent = useCallback((scope: SideraReadingContextScope) => {
+    if (presentation === "agent-tool") { setEvidenceOpen(false); onUseResearchScope?.(scope); return; }
     setAgentScope(scope);
     setAgentDraft("");
     setAgentOpenedAtMs(Date.now());
     setAgentOpen(true);
-  }, []);
+  }, [presentation, onUseResearchScope]);
 
   const openSelectedEvidenceAgent = useCallback(async () => {
-    if (!activeVersionId || !measuredSelection || !onAskEvidence) return;
+    if (!activeVersionId || !measuredSelection || (!onAskEvidence && !onUseResearchScope)) return;
     try {
       const anchor = await resolveSelectionAnchor(measuredSelection);
       selectionBeforeAgentRef.current = measuredSelection;
@@ -1994,17 +2270,17 @@ export function DocumentReaderShell({
     } catch (error) {
       onNotice?.(readerErrorMessage(error, "所选证据暂时无法用于提问。"), "error");
     }
-  }, [activeVersionId, measuredSelection, onAskEvidence, onNotice, openEvidenceAgent, paperId, resolveSelectionAnchor]);
+  }, [activeVersionId, measuredSelection, onAskEvidence, onUseResearchScope, onNotice, openEvidenceAgent, paperId, resolveSelectionAnchor]);
 
   const openPageEvidenceAgent = useCallback((kind: "current-page" | "document-retrieval") => {
-    if (!activeVersionId || !onAskEvidence) return;
+    if (!activeVersionId || (!onAskEvidence && !onUseResearchScope)) return;
     openEvidenceAgent({
       kind,
       paperId,
       documentVersionId: activeVersionId,
       ...(kind === "current-page" ? { pageIndex: currentPage - 1 } : {}),
     });
-  }, [activeVersionId, currentPage, onAskEvidence, openEvidenceAgent, paperId]);
+  }, [activeVersionId, currentPage, onAskEvidence, onUseResearchScope, openEvidenceAgent, paperId]);
 
   const closeEvidenceAgent = useCallback(() => {
     setAgentOpen(false);
@@ -2109,10 +2385,10 @@ export function DocumentReaderShell({
       }
     }
     if (focusedEvidenceAnchor) {
-      append(focusedEvidenceAnchor.pageIndex + 1, focusedEvidenceAnchor.rects, "blue");
+      append(focusedEvidenceAnchor.pageIndex + 1, activeEvidencePresentation?.rects ?? focusedEvidenceAnchor.rects, "blue");
     }
     return byPage;
-  }, [activeHit, annotations, focusedEvidenceAnchor]);
+  }, [activeHit, annotations, focusedEvidenceAnchor, activeEvidencePresentation]);
 
   const visiblePages = useMemo(() => {
     if (!manifest) return [];
@@ -2132,8 +2408,14 @@ export function DocumentReaderShell({
   }, [manifest, session?.pageCount]);
 
   useEffect(() => {
+    if (!active || presentation !== "agent-tool" || !session || !viewportRef.current) return;
+    return observeDocumentViewportPages(viewportRef.current, (pages) => setViewportPages((old) =>
+      old.length === pages.length && old.every((page, index) => page === pages[index]) ? old : pages));
+  }, [active, presentation, session, scale, visiblePages]);
+
+  useEffect(() => {
     const pending = pendingRestoreRef.current;
-    if (!manifest || !pending) return undefined;
+    if (!active || !manifest || !pending) return undefined;
     const rendererReady = Boolean(session) || Boolean(sessionError);
     if (!rendererReady) return undefined;
     const pageCountIsAuthoritative = Boolean(session)
@@ -2142,6 +2424,7 @@ export function DocumentReaderShell({
     if (!pageCountIsAuthoritative) return undefined;
 
     const sequence = manifestRequestRef.current.sequence;
+    const positionSequence = readerPositionSequenceRef.current;
     const actualPageCount = Math.max(1, session?.pageCount ?? manifest.pageCount);
     const restoredPage = clamp(pending.pageNumber, 1, actualPageCount);
     const restoredScale = clamp(pending.scale, MIN_SCALE, MAX_SCALE);
@@ -2150,7 +2433,7 @@ export function DocumentReaderShell({
     const firstFrame = window.requestAnimationFrame(() => {
       secondFrame = window.requestAnimationFrame(() => {
         if (
-          !mountedRef.current
+          !readerActiveRef.current || !mountedRef.current
           || manifestRequestRef.current.sequence !== sequence
           || pendingRestoreRef.current !== pending
         ) return;
@@ -2159,6 +2442,7 @@ export function DocumentReaderShell({
         setScale(restoredScale);
         setScrollOffset(Math.max(0, pending.scrollOffset));
         const applyPosition = () => {
+          if (!readerActiveRef.current || readerPositionSequenceRef.current !== positionSequence) return;
           const viewport = viewportRef.current;
           if (!viewport) return;
           if (pending.scrollOffset > 0) {
@@ -2170,6 +2454,10 @@ export function DocumentReaderShell({
         applyPosition();
         restoredRef.current = true;
         pendingRestoreRef.current = undefined;
+        setReaderRestoreRevision((value) => value + 1);
+        readerStateChangeRef.current?.({ documentVersionId: manifest.documentVersionId,
+          pageNumber: restoredPage, scrollOffset: Math.max(0, pending.scrollOffset), scale: restoredScale,
+          updatedAtMs: Date.now() });
         reapplyTimer = window.setTimeout(applyPosition, 180);
       });
     });
@@ -2178,14 +2466,14 @@ export function DocumentReaderShell({
       if (secondFrame) window.cancelAnimationFrame(secondFrame);
       if (reapplyTimer) window.clearTimeout(reapplyTimer);
     };
-  }, [manifest, session, sessionError, visiblePages.length]);
+  }, [manifest, session, sessionError, visiblePages.length, active]);
 
   const safeContentUri = manifest?.contentUri.startsWith("sidera-document://")
     ? manifest.contentUri
     : undefined;
 
   return (
-    <section className="document-reader-shell" aria-label="全文阅读台">
+    <section className="document-reader-shell" data-presentation={presentation} aria-label="全文阅读台">
       <header className="document-reader-toolbar">
         <button
           type="button"
@@ -2197,10 +2485,21 @@ export function DocumentReaderShell({
         </button>
         <div className="document-reader-title" title={manifest?.title || title}>
           <strong>{manifest?.title || title}</strong>
-          {activeParseState ? (
+          {prepareNativeTextOnOpen ? (
+            <span data-native-text-state={nativeText.state} role="status" title={nativeText.message}>{nativeTextLabel}</span>
+          ) : activeParseState ? (
             <span data-state={activeParseState}>{parseStateLabel(activeParseState)}</span>
           ) : null}
         </div>
+        {prepareNativeTextOnOpen && nativeText.state === "preparing" ? (
+          <button type="button" className="document-reader-toolbar-button" onClick={nativeText.stop}>
+            <Square size={13} aria-hidden="true" />停止准备
+          </button>
+        ) : prepareNativeTextOnOpen && ["failed", "cancelled", "no-text"].includes(nativeText.state) ? (
+          <button type="button" className="document-reader-toolbar-button" onClick={nativeText.retry}>
+            <RotateCcw size={13} aria-hidden="true" />重试文字
+          </button>
+        ) : null}
         <form className="document-reader-page-control" onSubmit={submitPage}>
           <button type="button" onClick={() => goToPage(currentPage - 1)} disabled={currentPage <= 1} aria-label="上一页">
             <ChevronLeft size={15} aria-hidden="true" />
@@ -2289,6 +2588,9 @@ export function DocumentReaderShell({
                 scale={scale}
                 root={viewportRef.current}
                 highlights={activeHighlights.get(page.pageNumber) ?? EMPTY_PAGE_RECTS}
+                requestedForNavigation={page.pageNumber === evidenceNavigationPage}
+                viewportRequested={presentation === "agent-tool" && viewportPages.includes(page.pageNumber)}
+                active={active}
                 sourcePageText={page.pageNumber === currentPage ? activeOcrPageText : undefined}
                 selection={measuredSelection?.pageNumber === page.pageNumber
                   ? measuredSelection
@@ -2315,6 +2617,17 @@ export function DocumentReaderShell({
         ) : null}
       </div>
 
+      {presentation === "agent-tool" && (initialEvidenceBusy || initialEvidenceError || readingActionBusy || readingActionError || nativeText.state === "failed" || activeEvidencePresentation?.note) ? (
+        <div className="document-reader-action-feedback" role={initialEvidenceError || readingActionError || nativeText.state === "failed" ? "alert" : "status"}>
+          <span>{initialEvidenceError || readingActionError || (nativeText.state === "failed" ? nativeText.message : readingActionBusy ? "正在准备阅读问题…" : initialEvidenceBusy ? "正在核对引用的版本、页码和原文…" : activeEvidencePresentation?.note)}</span>
+          {initialEvidenceError && <button type="button" onClick={() => setInitialEvidenceRetry((value) => value + 1)}>重试同一引用</button>}
+          {readingActionBusy && <button type="button" onClick={() => {
+            readingActionSequenceRef.current += 1; readingActionControllerRef.current?.abort();
+            readingActionControllerRef.current = undefined; setReadingActionBusy(false);
+          }}>取消准备</button>}
+          {readingActionError && <button type="button" onClick={() => setReadingActionError(undefined)}>关闭提示</button>}
+        </div>
+      ) : null}
       {measuredSelection ? (
         <div
           className="document-reader-selection-menu"
@@ -2343,7 +2656,7 @@ export function DocumentReaderShell({
           >
             <Bookmark size={14} aria-hidden="true" />保存证据
           </button>
-          {onAskEvidence ? (
+          {onAskEvidence || onUseResearchScope ? (
             <button
               type="button"
               onClick={() => void openSelectedEvidenceAgent()}
@@ -2351,6 +2664,20 @@ export function DocumentReaderShell({
             >
               <Sparkles size={14} aria-hidden="true" />用此证据提问
             </button>
+          ) : null}
+          {presentation === "agent-tool" && onPrepareReadingAction ? (
+            <details className="document-reader-reading-actions" onKeyDown={(event) => {
+              if (event.key === "Escape") { event.preventDefault(); event.stopPropagation();
+                event.currentTarget.open = false; event.currentTarget.querySelector<HTMLElement>("summary")?.focus(); }
+            }}>
+              <summary>阅读助手</summary>
+              <div>
+                <button type="button" disabled={readingActionBusy || nativeTextPreparing || Boolean(selectionAction || evidenceMutationId)}
+                  onClick={() => void prepareReadingAction("translate-selection")}>翻译选段</button>
+                <button type="button" disabled={readingActionBusy || nativeTextPreparing || Boolean(selectionAction || evidenceMutationId)}
+                  onClick={() => void prepareReadingAction("explain-selection")}>解释选段</button>
+              </div>
+            </details>
           ) : null}
         </div>
       ) : null}
@@ -2586,7 +2913,7 @@ export function DocumentReaderShell({
           {ocrError ? <p className="document-reader-sheet-error" role="alert">{ocrError}</p> : null}
         </section>
 
-        {onAskEvidence ? (
+        {onAskEvidence || onUseResearchScope ? (
           <nav className="document-reader-agent-actions" aria-label="文档证据提问">
             <button
               type="button"
@@ -2595,6 +2922,13 @@ export function DocumentReaderShell({
             >
               <MessageSquare size={13} aria-hidden="true" />用当前页提问
             </button>
+            {presentation === "agent-tool" && onPrepareReadingAction ? (
+              <button type="button" disabled={readingActionBusy || !activeVersionId || nativeTextPreparing || (prepareNativeTextOnOpen && !hasCurrentPageText)}
+                title={prepareNativeTextOnOpen && !hasCurrentPageText ? "本页无可用文字，不会自动 OCR 或扩大范围。" : undefined}
+                onClick={() => void prepareReadingAction("summarize-page")}>
+                <Sparkles size={13} aria-hidden="true" />{readingActionBusy ? "正在准备…" : "总结当前页"}
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => openPageEvidenceAgent("document-retrieval")}
@@ -2778,7 +3112,7 @@ export function DocumentReaderShell({
                 <strong>{activeParseState ? parseStateLabel(activeParseState) : "状态读取中"}</strong>
                 <span>{parseSnapshot?.message ?? manifest?.parseMessage ?? "页码索引与原始 PDF 分离保存。"}</span>
               </div>
-              {activeParseState === "queued" || activeParseState === "running" ? (
+              {prepareNativeTextOnOpen ? null : activeParseState === "queued" || activeParseState === "running" ? (
                 <button type="button" onClick={cancelParse}><Square size={13} aria-hidden="true" />停止</button>
               ) : activeParseState !== "ready" && activeParseState !== "needs-ocr" ? (
                 <button type="button" onClick={startParse}><FileSearch size={13} aria-hidden="true" />解析</button>
@@ -2832,7 +3166,7 @@ export function DocumentReaderShell({
           </details>
         </details>
       </WorkbenchSideSheet>
-      {agentOpen && agentScope ? (
+      {presentation === "standalone" && agentOpen && agentScope ? (
         <aside
           className="document-reader-agent-overlay"
           role="dialog"

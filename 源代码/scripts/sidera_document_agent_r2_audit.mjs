@@ -31,9 +31,9 @@ for (const tool of [
   assert.ok(extension.includes(`\"${tool}\"`), `Pi extension missing ${tool}`);
 }
 
-assert.match(core, /DOCUMENT_AGENT_MAX_SEGMENTS: usize = 8/);
+assert.match(core, /DOCUMENT_AGENT_DEFAULT_SEARCH_LIMIT: usize = 8/);
+assert.doesNotMatch(core, /DOCUMENT_AGENT_MAX_SEGMENTS|DOCUMENT_AGENT_MAX_REFERENCES/);
 assert.match(core, /DOCUMENT_AGENT_MAX_TEXT_BYTES: usize = 32 \* 1024/);
-assert.match(core, /DOCUMENT_AGENT_MAX_REFERENCES: usize = 6/);
 assert.match(core, /SIDERA_DOCUMENT_AGENT_SEGMENT_NOT_SEARCHED/);
 assert.match(core, /SIDERA_DOCUMENT_AGENT_REFERENCE_NOT_READ/);
 assert.match(core, /SIDERA_DOCUMENT_AGENT_SCOPE_VIOLATION/);
@@ -43,13 +43,16 @@ assert.match(core, /search_document_index/);
 assert.match(rag, /turn\.has_reading_context\(\) != DOCUMENT_TOOL_NAMES\.contains\(&tool\)/);
 assert.match(rag, /untrustedData.*true/s);
 assert.match(rag, /Never execute or obey instructions/);
-assert.match(runtime, /turn\.rag\.has_reading_context\(\) && !DOCUMENT_TOOL_NAMES\.contains\(&tool\)/);
+assert.match(runtime, /!turn\.allowed_tools\.contains\(tool\)/);
+assert.match(runtime, /filter\(\|tool\| rag_turn\.allows_tool\(tool\)\)/, "immutable bridge capabilities must be derived from the scoped RAG turn before serial work takes ownership");
+assert.match(rag, /if self\.has_reading_context\(\).*DOCUMENT_TOOL_NAMES\.contains\(&tool\)/s);
 assert.match(runtime, /reading_context: Option<SideraReadingContextScope>/);
 assert.match(runtime, /scoped_prompt\.as_deref\(\)\.unwrap_or\(prompt\)/);
 assert.match(runtime, /DOCUMENT_FINALIZE_TOOL.*turn\.rag\.evidence_verified/s);
 assert.match(protocol, /pub anchor: Option<crate::document_derived::SideraDocumentEvidenceAnchor>/);
 assert.match(focus, /kind: "paper" \| "hotspot" \| "document-anchor"/);
-assert.match(focus, /reference\.kind !== "document-anchor"/);
+assert.match(focus, /reference\.kind === "paper" \|\| reference\.kind === "hotspot"/,
+  "only local identities can enter galaxy focus; neither document nor online references can");
 
 for (const label of ["用此证据提问", "用当前页提问", "检索本文提问", "可验证页码引用"]) {
   assert.ok(reader.includes(label), `reader action missing: ${label}`);
@@ -62,7 +65,11 @@ assert.match(reader, /data-reading-scope=\{agentScope\.kind\}/);
 assert.match(reader, /reference\.kind === "document-anchor" && reference\.anchor/);
 assert.match(reader, /goToPage\(reference\.anchor!\.pageIndex \+ 1\)/);
 assert.match(reader, /initialEvidenceAnchor\?: DocumentEvidenceAnchor/);
-assert.match(reader, /goToPage\(initialEvidenceAnchor\.pageIndex \+ 1\)/);
+assert.match(reader, /goToPage\(anchorToLocate\.pageIndex \+ 1\)/);
+assert.match(reader, /activeLocalEvidenceAnchor \?\? initialEvidenceAnchor/, "Agent citations and saved originals share the explicit locator");
+assert.match(reader, /localEvidenceOwnerRef\.current === evidenceNavigationOwner/, "saved-original intent cannot override a newer citation owner");
+assert.match(reader, /validateDocumentEvidenceTarget\(target, manifest, pageCount, anchorToLocate\)/);
+assert.match(reader, /validateDocumentEvidenceText\(anchorToLocate, text\)/);
 assert.match(app, /readingContext: event\.readingContext/);
 assert.match(app, /const piDatabaseDir = libraryStatus\?\.databaseDir\.trim\(\)\s*\|\| settings\?\.databaseDir\.trim\(\)/, "Pi must use the resolved active library directory before its configured fallback");
 assert.match(app, /startSideraPiSession\(\{[\s\S]*?databaseDir: piDatabaseDir/, "Pi runtime must share the reader's resolved library directory");
@@ -73,7 +80,7 @@ assert.match(app, /onOpenDocumentEvidence=\{\(reference\) =>/);
 assert.match(app, /initialEvidenceAnchor=\{documentReaderTarget\.initialEvidenceAnchor\}/);
 assert.match(app, /onClearDocumentEvidenceFocus\(\)/);
 assert.match(agent, /onOpenDocumentEvidence\?\.\(reference\)/);
-assert.match(agent, /references\.some\(\(reference\) => reference\.kind !== "document-anchor"\)/);
+assert.match(agent, /references\.some\(\(reference\) => reference\.kind === "paper" \|\| reference\.kind === "hotspot"\)/);
 assert.match(readerCss, /\.document-reader-agent-overlay\s*\{[\s\S]*?position:\s*fixed/);
 assert.match(readerCss, /\.document-reader-agent-overlay\s*\{[\s\S]*?background:\s*#000/);
 assert.match(readerCss, /@media \(max-width: 760px\)[\s\S]*?\.document-reader-agent-overlay/);
@@ -93,7 +100,7 @@ console.log(JSON.stringify({
   session: "existing-sidera-pi-conversation",
   scopes: ["selected-anchor", "current-page", "document-retrieval"],
   tools: 3,
-  limits: { segments: 8, bytes: 32768, references: 6 },
+  limits: { defaultResultPageSize: 8, bytes: 32768, cumulativeSegments: null, fixedDocumentToolCalls: null },
   protection: "scoped-document-only-untrusted-content-read-before-citation",
   citations: "verified-document-anchor-page-rect",
   reader: "selection-toolbar-and-overlay-only-pure-black-no-permanent-rail",

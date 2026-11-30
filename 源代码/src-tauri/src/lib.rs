@@ -4,6 +4,7 @@ pub mod semantic_embedding;
 #[cfg(feature = "dev-tools")]
 mod semantic_modeling_preview_audit;
 mod sidera_conversations;
+mod sidera_dev_acceptance;
 mod sidera_document_ocr;
 mod sidera_document_protocol;
 mod sidera_documents;
@@ -12,8 +13,11 @@ mod sidera_institution_browser;
 mod sidera_institution_protocol;
 mod sidera_institution_runtime;
 mod sidera_pi_runtime;
+mod sidera_pi_sessions;
 mod sidera_rag;
+mod sidera_research_context;
 mod sidera_stream_gate;
+mod sidera_tool_lifecycle;
 mod sidera_window_host;
 
 #[cfg(feature = "dev-tools")]
@@ -67,17 +71,18 @@ use research_hotspots_core::modeling_preview::{
     deterministic_visual_sample, quantize_preview_coordinate, stable_paper_slot,
     ModelingPreviewAssignment, ModelingPreviewBatchRange, ModelingPreviewCounts,
     ModelingPreviewEventKind, ModelingPreviewHotspot, ModelingPreviewLayout,
-    ModelingPreviewLineage, ModelingPreviewPaper, ModelingPreviewReducer, ModelingPreviewVersions,
-    SemanticModelingPreviewEventV1, SemanticModelingPreviewSnapshotV1,
-    MODELING_PREVIEW_BATCH_LIMIT, MODELING_PREVIEW_EVENT_NAME, MODELING_PREVIEW_PROTOCOL_VERSION,
-    MODELING_PREVIEW_SAMPLE_LIMIT,
+    ModelingPreviewLayoutCheckpoint, ModelingPreviewLineage, ModelingPreviewPaper,
+    ModelingPreviewReducer, ModelingPreviewVersions, SemanticModelingPreviewEventV1,
+    SemanticModelingPreviewSnapshotV1, MODELING_PREVIEW_BATCH_LIMIT, MODELING_PREVIEW_EVENT_NAME,
+    MODELING_PREVIEW_PROTOCOL_VERSION, MODELING_PREVIEW_SAMPLE_LIMIT,
 };
 use research_hotspots_core::semantic_layout::{
     multiply_matrix_vector_3d, orthogonal_procrustes_3d, project_semantic_embeddings,
     project_semantic_hotspot_centroids, scale_semantic_local_point_sets, semantic_centroid_record,
     semantic_hotspot_identity_key, semantic_hotspot_identity_sha256, stable_semantic_hotspot_id,
-    SemanticPaperDocument, SemanticPoint3, SEMANTIC_LAYOUT_VERSION, SEMANTIC_LOCAL_P95_RADIUS,
-    SEMANTIC_MODEL_ID, SEMANTIC_MODEL_REVISION, SEMANTIC_PROJECTION_VERSION,
+    SemanticEmbeddingRecord, SemanticPaperDocument, SemanticPoint3, SEMANTIC_LAYOUT_VERSION,
+    SEMANTIC_LOCAL_P95_RADIUS, SEMANTIC_MODEL_ID, SEMANTIC_MODEL_REVISION,
+    SEMANTIC_PROJECTION_VERSION,
 };
 use research_hotspots_core::{
     atomic_replace_file_with_rollback, create_empty_library_atomically, current_library_revision,
@@ -789,6 +794,8 @@ struct DefaultLibraryManifest {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LibrarySetupState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dev_acceptance: Option<sidera_dev_acceptance::AcceptanceInfo>,
     configured: bool,
     database_dir: Option<String>,
     database_path: Option<String>,
@@ -1028,6 +1035,7 @@ struct SemanticModelingPreviewPayload {
     hotspots: Vec<ModelingPreviewHotspot>,
     assignments: Vec<ModelingPreviewAssignment>,
     layouts: Vec<ModelingPreviewLayout>,
+    layout_checkpoint: Option<ModelingPreviewLayoutCheckpoint>,
     lineage: Vec<ModelingPreviewLineage>,
     snapshot_id: Option<String>,
     terminal_reason: Option<String>,
@@ -2529,6 +2537,7 @@ fn start_semantic_modeling_preview(
         hotspots: Vec::new(),
         assignments: Vec::new(),
         layouts: Vec::new(),
+        layout_checkpoint: None,
         lineage: Vec::new(),
         snapshot_id: None,
         terminal_reason: None,
@@ -2602,6 +2611,7 @@ fn record_semantic_modeling_preview(
             hotspots: payload.hotspots,
             assignments: payload.assignments,
             layouts: payload.layouts,
+            layout_checkpoint: payload.layout_checkpoint,
             lineage: payload.lineage,
             snapshot_id: payload.snapshot_id,
             terminal_reason: payload.terminal_reason,
@@ -2705,8 +2715,11 @@ fn get_library_setup_state(
     app: tauri::AppHandle,
     database_dir: Option<String>,
 ) -> Result<LibrarySetupState, String> {
-    let seed_manifest = load_default_library_manifest(&app).ok();
-    let configured_dir = database_dir
+    let acceptance = sidera_dev_acceptance::environment()?;
+    let seed_manifest = if acceptance.is_some() { None } else { load_default_library_manifest(&app).ok() };
+    let configured_dir = if let Some(environment) = &acceptance {
+        Some(environment.database_dir(database_dir.as_deref())?)
+    } else { database_dir
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
         .or_else(|| {
@@ -2715,10 +2728,11 @@ fn get_library_setup_state(
             } else {
                 None
             }
-        });
+        }) };
 
     let Some(database_dir) = configured_dir else {
         return Ok(LibrarySetupState {
+            dev_acceptance: None,
             configured: false,
             database_dir: None,
             database_path: None,
@@ -2831,6 +2845,7 @@ fn get_library_setup_state(
     };
 
     Ok(LibrarySetupState {
+        dev_acceptance: acceptance.map(|environment| environment.info()),
         configured: database_valid,
         database_dir: Some(database_dir.to_string_lossy().to_string()),
         database_path: Some(database_path.to_string_lossy().to_string()),
@@ -3580,24 +3595,9 @@ fn get_papers_by_ids(
 ) -> Result<Vec<PaperRecord>, String> {
     let (conn, _, _) = open_library_database(&app, database_dir)?;
     let project_id = project_id.unwrap_or_else(default_project_id);
-    let mut rows = Vec::new();
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, project_id, source, title, abstract, authors, categories, field, published_date, year, url, doi, created_at, updated_at
-             FROM papers WHERE id = ?1 AND project_id = ?2",
-        )
-        .map_err(|error| error.to_string())?;
-    for id in ids {
-        let id = scoped_id(&project_id, &id);
-        if let Some(paper) = stmt
-            .query_row(params![id, project_id], row_to_paper)
-            .optional()
-            .map_err(|error| error.to_string())?
-        {
-            rows.push(paper);
-        }
-    }
-    Ok(rows)
+    research_hotspots_core::paper_lookup::get_project_papers_by_ids(
+        &conn, &project_id, &ids, row_to_paper,
+    )
 }
 
 #[tauri::command]
@@ -4420,6 +4420,40 @@ fn prepare_library_cluster_with_control(
         MODELING_PREVIEW_SAMPLE_LIMIT,
     );
     let visual_sample_set = visual_sample_ids.iter().cloned().collect::<HashSet<_>>();
+    // Final hotspot ownership is determined entirely by the retained lexical groups. Build it
+    // before embedding so the preview can truthfully color papers by their eventual owner while
+    // semantic coordinates are still unavailable.
+    let mut assigned_candidates =
+        vec![Vec::<(RepresentativeCandidate, f64)>::new(); hotspots.len()];
+    for group in &sorted_groups {
+        let group_key = format!("{}::{}", group.field, group.keyword);
+        let target_index = retained_index.get(&group_key).copied().unwrap_or_else(|| {
+            hotspots
+                .iter()
+                .enumerate()
+                .filter(|(_, hotspot)| hotspot.field == group.field)
+                .max_by(|(_, left), (_, right)| {
+                    hotspot_group_overlap(left, group)
+                        .partial_cmp(&hotspot_group_overlap(right, group))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| left.paper_count.cmp(&right.paper_count))
+                })
+                .map(|(index, _)| index)
+                .unwrap_or_else(|| {
+                    hotspots
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, hotspot)| hotspot.paper_count)
+                        .map(|(index, _)| index)
+                        .unwrap_or(0)
+                })
+        });
+        let hotspot = &hotspots[target_index];
+        let group_score = hotspot_group_overlap(hotspot, group);
+        for candidate in &group.representative_candidates {
+            assigned_candidates[target_index].push((candidate.clone(), group_score));
+        }
+    }
     if let Some(task) = modeling_task {
         for (batch_index, chunk) in visual_sample_ids
             .chunks(MODELING_PREVIEW_BATCH_LIMIT)
@@ -4482,12 +4516,57 @@ fn prepare_library_cluster_with_control(
                 |counts| counts.proto_hotspots = hotspot_count,
             );
         }
+        let mut preview_assignments = Vec::new();
+        for (hotspot_index, candidates) in assigned_candidates.iter().enumerate() {
+            for (candidate, _) in candidates {
+                if visual_sample_set.contains(&candidate.id) {
+                    preview_assignments.push(ModelingPreviewAssignment {
+                        paper_id: candidate.id.clone(),
+                        hotspot_id: hotspots[hotspot_index].id.clone(),
+                    });
+                }
+            }
+        }
+        for (batch_index, chunk) in preview_assignments
+            .chunks(MODELING_PREVIEW_BATCH_LIMIT)
+            .enumerate()
+        {
+            let start = batch_index * MODELING_PREVIEW_BATCH_LIMIT;
+            let _ = record_semantic_modeling_preview(
+                task,
+                app,
+                ModelingPreviewEventKind::AssignmentDelta,
+                "assignments",
+                SemanticModelingPreviewPayload {
+                    batch: ModelingPreviewBatchRange {
+                        start,
+                        end: start + chunk.len(),
+                        total: preview_assignments.len(),
+                    },
+                    assignments: chunk.to_vec(),
+                    ..SemanticModelingPreviewPayload::default()
+                },
+                |counts| counts.assignments = assigned_candidates.iter().map(Vec::len).sum(),
+            );
+        }
     }
     let default_control = semantic_embedding::SemanticEmbeddingControl::default();
     let control = modeling_task
         .map(|task| &task.control)
         .unwrap_or(&default_control);
     let mut embedding_states = HashMap::<String, String>::new();
+    let preview_checkpoint_stride = {
+        let target = (semantic_documents.len() + 11) / 12;
+        let chunk = semantic_embedding::SEMANTIC_EMBEDDING_CHUNK_SIZE;
+        ((target + chunk - 1) / chunk).max(1) * chunk
+    };
+    let mut preview_next_checkpoint = preview_checkpoint_stride;
+    let mut preview_checkpoint_count = 0_u64;
+    let mut preview_available_embeddings = HashMap::<String, SemanticEmbeddingRecord>::new();
+    let mut preview_previous_layouts = HashMap::<String, SemanticPoint3>::new();
+    let mut preview_last_checkpoint_at = Instant::now()
+        .checked_sub(Duration::from_millis(500))
+        .unwrap_or_else(Instant::now);
     let (embedding_records, _embedding_provider, _embedding_fallback_reason) =
         semantic_embedding::resolve_embedding_records_with_progress(
             conn,
@@ -4496,10 +4575,13 @@ fn prepare_library_cluster_with_control(
             embedding_device,
             now_millis().min(i64::MAX as u128) as i64,
             control,
-            |embedding_progress| {
+            |embedding_progress, batch_records| {
                 for paper_id in &embedding_progress.paper_ids {
                     embedding_states
                         .insert(paper_id.clone(), embedding_progress.embedding_state.clone());
+                }
+                for record in batch_records {
+                    preview_available_embeddings.insert(record.paper_id.clone(), record.clone());
                 }
                 if let Some(task) = modeling_task {
                     if let Ok(mut progress) = task.progress.lock() {
@@ -4574,6 +4656,50 @@ fn prepare_library_cluster_with_control(
                             },
                         );
                     }
+                    let processed = embedding_progress.processed;
+                    let total = embedding_progress.total;
+                    let checkpoint_due = processed < total
+                        && processed >= preview_next_checkpoint
+                        && preview_checkpoint_count < 12
+                        && preview_last_checkpoint_at.elapsed() >= Duration::from_millis(500);
+                    if checkpoint_due {
+                        preview_next_checkpoint =
+                            preview_next_checkpoint.saturating_add(preview_checkpoint_stride);
+                        if let Ok(layouts) = incremental_preview_layouts(
+                            &hotspots,
+                            &assigned_candidates,
+                            &preview_available_embeddings,
+                            &visual_sample_set,
+                            &preview_previous_layouts,
+                        ) {
+                            preview_checkpoint_count = preview_checkpoint_count.saturating_add(1);
+                            emit_semantic_modeling_layout_checkpoint(
+                                task,
+                                app,
+                                "incremental-layout",
+                                preview_checkpoint_count,
+                                processed,
+                                total,
+                                true,
+                                &layouts,
+                                layouts.len(),
+                            );
+                            preview_previous_layouts = layouts
+                                .iter()
+                                .map(|layout| {
+                                    (
+                                        format!("{}:{}", layout.entity_kind, layout.entity_id),
+                                        SemanticPoint3 {
+                                            x: layout.x,
+                                            y: layout.y,
+                                            z: layout.z,
+                                        },
+                                    )
+                                })
+                                .collect();
+                            preview_last_checkpoint_at = Instant::now();
+                        }
+                    }
                 }
             },
         )?;
@@ -4591,38 +4717,6 @@ fn prepare_library_cluster_with_control(
         .into_iter()
         .map(|record| (record.paper_id.clone(), record))
         .collect::<HashMap<_, _>>();
-    let mut assigned_candidates =
-        vec![Vec::<(RepresentativeCandidate, f64)>::new(); hotspots.len()];
-    for group in &sorted_groups {
-        let group_key = format!("{}::{}", group.field, group.keyword);
-        let target_index = retained_index.get(&group_key).copied().unwrap_or_else(|| {
-            hotspots
-                .iter()
-                .enumerate()
-                .filter(|(_, hotspot)| hotspot.field == group.field)
-                .max_by(|(_, left), (_, right)| {
-                    hotspot_group_overlap(left, group)
-                        .partial_cmp(&hotspot_group_overlap(right, group))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| left.paper_count.cmp(&right.paper_count))
-                })
-                .map(|(index, _)| index)
-                .unwrap_or_else(|| {
-                    hotspots
-                        .iter()
-                        .enumerate()
-                        .max_by_key(|(_, hotspot)| hotspot.paper_count)
-                        .map(|(index, _)| index)
-                        .unwrap_or(0)
-                })
-        });
-        let hotspot = &hotspots[target_index];
-        let group_score = hotspot_group_overlap(hotspot, group);
-        for candidate in &group.representative_candidates {
-            assigned_candidates[target_index].push((candidate.clone(), group_score));
-        }
-    }
-
     if let Some(task) = modeling_task {
         let mut progress = task
             .progress
@@ -4820,26 +4914,17 @@ fn prepare_library_cluster_with_control(
                     z: quantize_preview_coordinate(membership.z),
                 }),
         );
-        for (batch_index, chunk) in layouts.chunks(MODELING_PREVIEW_BATCH_LIMIT).enumerate() {
-            let start = batch_index * MODELING_PREVIEW_BATCH_LIMIT;
-            let total_layouts = memberships.len() + hotspots.len();
-            let _ = record_semantic_modeling_preview(
-                task,
-                app,
-                ModelingPreviewEventKind::LayoutDelta,
-                "layout",
-                SemanticModelingPreviewPayload {
-                    batch: ModelingPreviewBatchRange {
-                        start,
-                        end: start + chunk.len(),
-                        total: layouts.len(),
-                    },
-                    layouts: chunk.to_vec(),
-                    ..SemanticModelingPreviewPayload::default()
-                },
-                |counts| counts.layouts = total_layouts,
-            );
-        }
+        emit_semantic_modeling_layout_checkpoint(
+            task,
+            app,
+            "layout",
+            preview_checkpoint_count.saturating_add(1),
+            semantic_documents.len(),
+            semantic_documents.len(),
+            false,
+            &layouts,
+            memberships.len() + hotspots.len(),
+        );
     }
 
     let snapshot_id = format!("{}:v20:{}", project_id, timestamp);
@@ -4967,6 +5052,190 @@ fn commit_prepared_library_cluster(
     }
     write_snapshot_in_transaction(tx, &prepared.snapshot)?;
     Ok(prepared.result.clone())
+}
+
+fn align_semantic_points_to_reference(
+    points: &mut HashMap<String, SemanticPoint3>,
+    reference: &HashMap<String, SemanticPoint3>,
+) {
+    let common = points
+        .iter()
+        .filter_map(|(id, point)| reference.get(id).map(|old| (*point, *old)))
+        .collect::<Vec<_>>();
+    if common.len() < 4 {
+        return;
+    }
+    let source = common
+        .iter()
+        .map(|(current, _)| [current.x, current.y, current.z])
+        .collect::<Vec<_>>();
+    let target = common
+        .iter()
+        .map(|(_, old)| [old.x, old.y, old.z])
+        .collect::<Vec<_>>();
+    let Ok(rotation) = orthogonal_procrustes_3d(&source, &target) else {
+        return;
+    };
+    for point in points.values_mut() {
+        let rotated = multiply_matrix_vector_3d(&rotation, [point.x, point.y, point.z]);
+        point.x = rotated[0];
+        point.y = rotated[1];
+        point.z = rotated[2];
+    }
+}
+
+fn incremental_preview_layouts(
+    hotspots: &[HotspotRecord],
+    assigned_candidates: &[Vec<(RepresentativeCandidate, f64)>],
+    available_embeddings: &HashMap<String, SemanticEmbeddingRecord>,
+    visible_paper_ids: &HashSet<String>,
+    previous: &HashMap<String, SemanticPoint3>,
+) -> Result<Vec<ModelingPreviewLayout>, String> {
+    let mut centroid_records = Vec::new();
+    for (hotspot_index, candidates) in assigned_candidates.iter().enumerate() {
+        let records = candidates
+            .iter()
+            .filter_map(|(candidate, _)| available_embeddings.get(&candidate.id).cloned())
+            .collect::<Vec<_>>();
+        if !records.is_empty() {
+            centroid_records.push(semantic_centroid_record(
+                &hotspots[hotspot_index].id,
+                &records,
+            )?);
+        }
+    }
+    if centroid_records.len() < 4 {
+        return Err("SEMANTIC_INCREMENTAL_HOTSPOT_PROJECTION_TOO_SMALL".into());
+    }
+    let mut hotspot_points = project_semantic_hotspot_centroids(&centroid_records)?;
+    let previous_hotspots = previous
+        .iter()
+        .filter_map(|(key, point)| {
+            key.strip_prefix("hotspot:")
+                .map(|id| (id.to_string(), *point))
+        })
+        .collect::<HashMap<_, _>>();
+    align_semantic_points_to_reference(&mut hotspot_points, &previous_hotspots);
+
+    let mut local_point_sets = assigned_candidates
+        .iter()
+        .map(|candidates| {
+            let records = candidates
+                .iter()
+                .filter(|(candidate, _)| visible_paper_ids.contains(&candidate.id))
+                .filter_map(|(candidate, _)| available_embeddings.get(&candidate.id).cloned())
+                .collect::<Vec<_>>();
+            project_semantic_embeddings(&records)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    scale_semantic_local_point_sets(&mut local_point_sets)?;
+
+    for (hotspot_index, points) in local_point_sets.iter_mut().enumerate() {
+        let hotspot_id = &hotspots[hotspot_index].id;
+        let Some(previous_hotspot) = previous.get(&format!("hotspot:{hotspot_id}")) else {
+            continue;
+        };
+        let local_reference = points
+            .keys()
+            .filter_map(|paper_id| {
+                previous.get(&format!("paper:{paper_id}")).map(|point| {
+                    (
+                        paper_id.clone(),
+                        SemanticPoint3 {
+                            x: point.x - previous_hotspot.x,
+                            y: point.y - previous_hotspot.y,
+                            z: point.z - previous_hotspot.z,
+                        },
+                    )
+                })
+            })
+            .collect::<HashMap<_, _>>();
+        align_semantic_points_to_reference(points, &local_reference);
+    }
+
+    let mut layouts = Vec::new();
+    for point in hotspot_points.iter() {
+        layouts.push(ModelingPreviewLayout {
+            entity_kind: "hotspot".into(),
+            entity_id: point.0.clone(),
+            x: quantize_preview_coordinate(point.1.x),
+            y: quantize_preview_coordinate(point.1.y),
+            z: quantize_preview_coordinate(point.1.z),
+        });
+    }
+    for (hotspot_index, points) in local_point_sets.iter().enumerate() {
+        let Some(hotspot_point) = hotspot_points.get(&hotspots[hotspot_index].id) else {
+            continue;
+        };
+        for (paper_id, point) in points {
+            layouts.push(ModelingPreviewLayout {
+                entity_kind: "paper".into(),
+                entity_id: paper_id.clone(),
+                x: quantize_preview_coordinate(hotspot_point.x + point.x),
+                y: quantize_preview_coordinate(hotspot_point.y + point.y),
+                z: quantize_preview_coordinate(hotspot_point.z + point.z),
+            });
+        }
+    }
+    layouts.sort_by(|left, right| {
+        left.entity_kind
+            .cmp(&right.entity_kind)
+            .then_with(|| left.entity_id.cmp(&right.entity_id))
+    });
+    Ok(layouts)
+}
+
+fn emit_semantic_modeling_layout_checkpoint(
+    task: &SemanticModelingTask,
+    app: Option<&tauri::AppHandle>,
+    stage: &str,
+    checkpoint_id: u64,
+    processed: usize,
+    total: usize,
+    provisional: bool,
+    layouts: &[ModelingPreviewLayout],
+    logical_layout_count: usize,
+) {
+    if layouts.is_empty() {
+        return;
+    }
+    let batch_count =
+        (layouts.len() + MODELING_PREVIEW_BATCH_LIMIT - 1) / MODELING_PREVIEW_BATCH_LIMIT;
+    for (batch_index, chunk) in layouts.chunks(MODELING_PREVIEW_BATCH_LIMIT).enumerate() {
+        let start = batch_index * MODELING_PREVIEW_BATCH_LIMIT;
+        let coalesced = checkpoint_id > 1 && batch_index == 0;
+        let _ = record_semantic_modeling_preview(
+            task,
+            app,
+            ModelingPreviewEventKind::LayoutDelta,
+            stage,
+            SemanticModelingPreviewPayload {
+                batch: ModelingPreviewBatchRange {
+                    start,
+                    end: start + chunk.len(),
+                    total: layouts.len(),
+                },
+                layouts: chunk.to_vec(),
+                layout_checkpoint: Some(ModelingPreviewLayoutCheckpoint {
+                    id: checkpoint_id,
+                    processed,
+                    total,
+                    provisional,
+                    batch_index,
+                    batch_count,
+                }),
+                ..SemanticModelingPreviewPayload::default()
+            },
+            |counts| {
+                counts.layouts = logical_layout_count;
+                if coalesced {
+                    counts.coalesced_layouts = counts
+                        .coalesced_layouts
+                        .saturating_add(layouts.len() as u64);
+                }
+            },
+        );
+    }
 }
 
 fn align_hotspot_projection_to_previous(
@@ -5728,7 +5997,11 @@ fn credential_service(project_id: &str, service: &str) -> String {
 }
 
 fn credential_entry(project_id: &str, service: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(&credential_service(project_id, service), "credential")
+    let mut namespace = credential_service(project_id, service);
+    if let Some(environment) = sidera_dev_acceptance::environment()? {
+        namespace = format!("{}:{namespace}", environment.credential_namespace());
+    }
+    keyring::Entry::new(&namespace, "credential")
         .map_err(|error| format!("Cannot access Windows Credential Manager: {error}"))
 }
 
@@ -5908,9 +6181,12 @@ async fn ai_chat(
 #[tauri::command]
 fn sidera_pi_start_session(
     app: tauri::AppHandle,
-    state: tauri::State<'_, sidera_pi_runtime::SideraPiRuntimeState>,
-    input: SideraPiStartSessionInput,
+    state: tauri::State<'_, sidera_pi_sessions::SideraPiSessionPool>,
+    mut input: SideraPiStartSessionInput,
 ) -> Result<sidera_pi_runtime::SideraPiSessionInfo, String> {
+    if let Some(environment) = sidera_dev_acceptance::environment()? {
+        input.database_dir = environment.database_dir(Some(&input.database_dir))?.to_string_lossy().into();
+    }
     let provider = input.provider.trim().to_ascii_lowercase();
     let service = format!("ai-{provider}");
     let api_key = read_app_credential(&input.project_id, &service)
@@ -5945,10 +6221,12 @@ fn sidera_pi_start_session(
         .join("@earendil-works")
         .join("pi-coding-agent")
         .join("package.json");
-    let cache_root = app
+    let cache_root = if let Some(environment) = sidera_dev_acceptance::environment()? {
+        environment.owned_directory("cache")?
+    } else { app
         .path()
         .app_cache_dir()
-        .map_err(|error| format!("SIDERA_PI_CACHE_PATH_FAILED:{error}"))?;
+        .map_err(|error| format!("SIDERA_PI_CACHE_PATH_FAILED:{error}"))? };
     let library_root = PathBuf::from(&input.database_dir);
     let session_root = sidera_conversations::session_root(&input.database_dir, &input.project_id)?;
     state.start_session(
@@ -5973,15 +6251,16 @@ fn sidera_pi_start_session(
 #[tauri::command]
 fn sidera_pi_submit_prompt(
     app: tauri::AppHandle,
-    state: tauri::State<'_, sidera_pi_runtime::SideraPiRuntimeState>,
+    state: tauri::State<'_, sidera_pi_sessions::SideraPiSessionPool>,
     input: sidera_pi_runtime::SideraPiSubmitPromptInput,
+    owner: Option<sidera_pi_sessions::PiSessionOwnerInput>,
 ) -> Result<(), String> {
-    state.submit_prompt(&app, input)
+    state.submit_prompt_owned(&app, input, owner.as_ref())
 }
 
 #[tauri::command]
 fn sidera_pi_abort_turn(
-    state: tauri::State<'_, sidera_pi_runtime::SideraPiRuntimeState>,
+    state: tauri::State<'_, sidera_pi_sessions::SideraPiSessionPool>,
     input: sidera_pi_runtime::SideraPiAbortTurnInput,
 ) -> Result<(), String> {
     state.abort_turn(input)
@@ -5989,22 +6268,24 @@ fn sidera_pi_abort_turn(
 
 #[tauri::command]
 fn sidera_pi_get_status(
-    state: tauri::State<'_, sidera_pi_runtime::SideraPiRuntimeState>,
+    state: tauri::State<'_, sidera_pi_sessions::SideraPiSessionPool>,
+    session_id: Option<String>,
 ) -> sidera_pi_runtime::SideraPiRuntimeStatus {
-    state.status()
+    state.status(session_id.as_deref())
 }
 
 #[tauri::command]
 fn sidera_pi_get_session_stats(
-    state: tauri::State<'_, sidera_pi_runtime::SideraPiRuntimeState>,
+    state: tauri::State<'_, sidera_pi_sessions::SideraPiSessionPool>,
+    session_id: Option<String>,
 ) -> Result<sidera_pi_runtime::SideraSessionStats, String> {
-    state.get_session_stats()
+    state.get_session_stats(session_id.as_deref())
 }
 
 #[tauri::command]
 fn sidera_pi_decide_tool_approval(
     app: tauri::AppHandle,
-    state: tauri::State<'_, sidera_pi_runtime::SideraPiRuntimeState>,
+    state: tauri::State<'_, sidera_pi_sessions::SideraPiSessionPool>,
     input: sidera_pi_runtime::SideraToolApprovalDecisionInput,
 ) -> Result<(), String> {
     state.decide_tool_approval(&app, input)
@@ -6013,9 +6294,11 @@ fn sidera_pi_decide_tool_approval(
 #[tauri::command]
 fn sidera_pi_stop_session(
     app: tauri::AppHandle,
-    state: tauri::State<'_, sidera_pi_runtime::SideraPiRuntimeState>,
+    state: tauri::State<'_, sidera_pi_sessions::SideraPiSessionPool>,
+    session_id: Option<String>,
+    owner: Option<sidera_pi_sessions::PiSessionOwnerInput>,
 ) {
-    state.stop_session(Some(&app));
+    state.stop_owned_session(Some(&app), session_id.as_deref(), owner.as_ref());
 }
 
 #[tauri::command]
@@ -6121,6 +6404,14 @@ fn sidera_conversation_open_recent(
     input: sidera_conversations::ConversationScopeInput,
 ) -> Result<Option<sidera_conversations::SideraConversationSnapshot>, String> {
     sidera_conversations::open_most_recent(input)
+}
+
+#[tauri::command]
+fn sidera_conversation_recover_interrupted(
+    state: tauri::State<'_, sidera_pi_sessions::SideraPiSessionPool>,
+    input: sidera_conversations::ConversationScopeInput,
+) -> Result<(), String> {
+    state.recover_while_idle(|| sidera_conversations::recover_interrupted(input))
 }
 
 #[tauri::command]
@@ -11550,6 +11841,10 @@ fn validate_library_location_impl(
     database_dir: &str,
     mode: &str,
 ) -> Result<LibraryLocationValidation, String> {
+    if let Some(environment) = sidera_dev_acceptance::environment()? {
+        environment.database_dir(Some(database_dir))?;
+        if mode.trim() != "existing" { return Err("SIDERA_ACCEPTANCE_USE_EXISTING_FIXTURES_ONLY".into()); }
+    }
     let mode_name = mode.trim().to_ascii_lowercase();
     let mode =
         FirstRunMode::parse(&mode_name).map_err(|_| "未知的论文库初始化方式。".to_string())?;
@@ -11720,6 +12015,9 @@ fn install_seed_library(app: &tauri::AppHandle, database_path: &Path) -> Result<
 }
 
 fn validate_database_file(database_path: &Path) -> Result<LibraryFileValidation, String> {
+    if let Some(directory) = database_path.parent() {
+        sidera_dev_acceptance::validate_database_dir(&directory.to_string_lossy())?;
+    }
     let project_id = default_project_id();
     let verified = validate_library_candidate_file(database_path, &project_id)
         .map_err(|error| format!("SQLite 论文库验证失败: {error}"))?;
@@ -11882,6 +12180,9 @@ fn resolve_database_dir(
     _app: &tauri::AppHandle,
     database_dir: Option<String>,
 ) -> Result<PathBuf, String> {
+    if let Some(environment) = sidera_dev_acceptance::environment()? {
+        return environment.database_dir(database_dir.as_deref());
+    }
     #[cfg(debug_assertions)]
     if let Some(path) = resolve_isolated_debug_database_dir()? {
         return Ok(path);
@@ -14164,9 +14465,32 @@ fn agent_get_draft_model_profiles(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Resolve and validate before any WebView/profile is created. Invalid or
+    // conflicting opt-in modes fail closed, rather than touching personal data.
+    let acceptance = sidera_dev_acceptance::environment().expect("Invalid development acceptance environment");
+    if let Some(environment) = &acceptance {
+        environment.prepare_fixtures().expect("Cannot prepare minimal acceptance fixtures");
+    }
+    let mut context = tauri::generate_context!();
+    if acceptance.is_some() {
+        for window in &mut context.config_mut().app.windows {
+            if window.label == "main" { window.create = false; }
+        }
+    }
     // Opt-in, fixed event codes only: no URLs, account data or page contents.
     let exit_trace = std::env::var_os("SIDERA_EXIT_TRACE").is_some_and(|value| value == "1");
     let builder = tauri::Builder::default()
+        .setup(move |app| {
+            if let Some(environment) = &acceptance {
+                let config = app.config().app.windows.iter().find(|window| window.label == "main")
+                    .ok_or("Acceptance main window configuration missing")?;
+                tauri::WebviewWindowBuilder::from_config(app, config)?
+                    .data_directory(environment.owned_directory("webview-main")?)
+                    .title("Sidera · 独立验收")
+                    .build()?;
+            }
+            Ok(())
+        })
         .on_window_event(move |window, event| {
             if window.label() != "main" {
                 return;
@@ -14194,9 +14518,10 @@ pub fn run() {
         .manage(sidera_document_protocol::SideraDocumentResourceRegistry::default())
         .manage(sidera_document_ocr::SideraDocumentOcrRuntimeState::default())
         .manage(sidera_documents::SideraDocumentIndexRuntimeState::default())
+        .manage(sidera_documents::SideraDocumentAcquisitionRuntimeState::default())
         .manage(sidera_institution_browser::SideraInstitutionBrowserRuntimeState::default())
         .manage(sidera_institution_runtime::SideraInstitutionRuntimeState::default())
-        .manage(sidera_pi_runtime::SideraPiRuntimeState::default());
+        .manage(sidera_pi_sessions::SideraPiSessionPool::default());
     #[cfg(all(not(test), feature = "desktop-dialog"))]
     let builder = builder.plugin(tauri_plugin_dialog::init());
     builder
@@ -14312,6 +14637,7 @@ pub fn run() {
             sidera_institution_runtime::sidera_research_search_start,
             sidera_institution_runtime::sidera_research_search_cancel,
             sidera_institution_runtime::sidera_research_search_snapshot,
+            sidera_institution_runtime::sidera_agent_institution_snapshot,
             sidera_institution_runtime::sidera_research_result_open,
             sidera_institution_runtime::sidera_import_review_create_from_search,
             sidera_institution_runtime::sidera_institution_result_open,
@@ -14332,6 +14658,9 @@ pub fn run() {
             sidera_import_review::sidera_import_read_fault_fixture_clear,
             sidera_documents::sidera_document_import_local,
             sidera_documents::sidera_document_attach_institution_download,
+            sidera_documents::sidera_single_full_text_check_library,
+            sidera_documents::sidera_document_prepare_institution_download,
+            sidera_documents::sidera_document_cancel_institution_preparation,
             sidera_documents::sidera_document_paper_snapshot,
             sidera_documents::sidera_document_open_institution_source,
             sidera_documents::sidera_document_open_version,
@@ -14352,6 +14681,8 @@ pub fn run() {
             sidera_documents::sidera_document_evidence_save,
             sidera_documents::sidera_document_evidence_delete,
             sidera_documents::sidera_document_saved_evidence_list,
+            sidera_documents::sidera_project_saved_evidence_query,
+            sidera_documents::sidera_project_saved_evidence_get,
             sidera_documents::sidera_document_saved_evidence_save,
             sidera_documents::sidera_document_saved_evidence_delete,
             sidera_documents::sidera_document_source_preference_get,
@@ -14373,6 +14704,7 @@ pub fn run() {
             sidera_document_ocr::sidera_document_ocr_cancel,
             sidera_conversation_list,
             sidera_conversation_open_recent,
+            sidera_conversation_recover_interrupted,
             sidera_conversation_create,
             sidera_conversation_open,
             sidera_conversation_rename,
@@ -14387,7 +14719,7 @@ pub fn run() {
             run_cluster_worker,
             run_health_check
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(move |_app, event| {
             if exit_trace {

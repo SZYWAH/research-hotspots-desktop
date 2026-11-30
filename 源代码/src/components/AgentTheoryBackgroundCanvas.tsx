@@ -34,6 +34,7 @@ import {
   type GalaxyPaperFocusState,
   type GalaxySystemViewMode,
 } from "./App17GalaxyCanvas";
+import { GALAXY_SHARED_CLOSEUP_ASSET_MODE } from "../visuals/galaxyDetails/galaxyDetailedAssets";
 
 export type AgentTheoryNavigationLevel = "overview" | "system" | "paper";
 
@@ -1030,6 +1031,7 @@ export function AgentTheoryBackgroundCanvas({
         command={command}
         representativePapers={[]}
         visualProfile="agent-theory"
+        detailedAssetMode={GALAXY_SHARED_CLOSEUP_ASSET_MODE}
         interactionMode={effectiveInteractionMode}
         labelsVisible={interactionMode === "explore"}
         initialCameraPose={initialCameraPose}

@@ -106,6 +106,8 @@ pub(crate) struct SideraImportCommitExecuteCommandInput {
     batch_version: i64,
     expected_revision: i64,
     client_commit_id: String,
+    #[serde(default)]
+    require_isolated_library: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -405,6 +407,9 @@ pub(crate) async fn sidera_import_review_commit_execute(
     mutation_state: tauri::State<'_, super::LibraryMutationRegistry>,
     input: SideraImportCommitExecuteCommandInput,
 ) -> Result<SideraImportCommitResult, String> {
+    if input.require_isolated_library {
+        crate::sidera_documents::require_single_acquisition_library(&app, input.database_dir.clone())?;
+    }
     let context = commit_context(&app, input.database_dir, input.project_id, input.batch_id)?;
     let registry = mutation_state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {

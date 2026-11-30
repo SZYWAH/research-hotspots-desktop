@@ -1,10 +1,65 @@
 import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
+import { createGalaxyBirthNebulaLayer } from "../visuals/galaxyBirthNebula/createGalaxyBirthNebulaLayer";
+import { createGalaxyBirthOpticalLayer } from "../visuals/galaxyBirthNebula/createGalaxyBirthOpticalLayer";
+import { createGalaxyBirthMacroArmLayer } from "../visuals/galaxyBirthNebula/createGalaxyBirthMacroArmLayer";
+import { createGalaxyBirthOrganicMacroLayer } from "../visuals/galaxyBirthNebula/createGalaxyBirthOrganicMacroLayer";
+import { galaxyBirthMacroFramingPositions, type GalaxyBirthMacroLayoutV1 } from "../lib/galaxyBirthMacroLayout";
+import { isGalaxyBirthOrganicMacroLayout, organicMacroFramingPositions,
+  type GalaxyBirthOrganicMacroLayout } from "../lib/galaxyBirthOrganicMacroLayout";
+import { galaxyBirthOrganicHotspotStyle, galaxyBirthOrganicPaperEligible,
+  measureGalaxyBirthOrganicHotspotVisibility,
+  type GalaxyBirthOrganicReviewFocus } from "../lib/galaxyBirthOrganicReviewFocus";
+import { galaxyBirthMorphologyReadableView, type GalaxyBirthMorphologyDescriptor } from "../lib/galaxyBirthArtisticLayout";
+import type { GalaxyResultPresentation } from "../lib/galaxyResultPresentation";
+import { sampleNebulaBirthPosition } from "../visuals/galaxyBirthNebula/nebulaDensityField";
+import { createGalaxyBirthPlaybackClock, advanceGalaxyBirthPlaybackClock } from "../lib/galaxyBirthPlaybackClock";
+import { createGalaxyBirthDensityState, advanceGalaxyBirthDensity, type GalaxyBirthDensityPoint } from "../lib/galaxyBirthDensity";
+import { resolveGalaxyBirthScreenPresentation, projectedGalaxyP90Diameter, GALAXY_BIRTH_BACKGROUND_CORE_GAIN } from "../lib/galaxyBirthScreenPresentation";
+import {
+  createGalaxyBirthCameraState, reduceGalaxyBirthCameraState,
+  solveGalaxyBirthCameraFit, preserveGalaxyBirthCameraProjection, measureGalaxyBirthCameraProjection,
+} from "../lib/galaxyBirthCameraState";
 import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 
 import type { App17GalaxyHotspotPoint, App17GalaxyPayload, HotspotEvidencePaperSnapshot } from "../types";
+import {
+  advanceGalaxyBirthCanvas,
+  prepareGalaxyBirthHandoff,
+  finalizeGalaxyBirthHandoff,
+  setGalaxyBirthPaperDensity,
+  setGalaxyBirthPresentationAdapter,
+  type GalaxyBirthPresentationAdapter,
+  settleGalaxyBirthCanvas,
+  type GalaxyBirthPreparedHandoff,
+  createGalaxyBirthCanvasRegistry,
+  GALAXY_BIRTH_FINAL_SETTLE_MAX_MS,
+  markGalaxyBirthHandoffFailure,
+  readGalaxyBirthCanvasFrame,
+  reconcileGalaxyBirthPreview,
+  type GalaxyBirthCanvasDiagnostics,
+  type GalaxyBirthCanvasRegistry,
+  type GalaxyBirthCanvasLineageFrame,
+  type GalaxyBirthCanvasPaperFrame,
+  type GalaxyBirthCanvasHotspotFrame,
+} from "../lib/galaxyBirthCanvasState";
+import {
+  galaxyBirthRunKey,
+  type GalaxyBirthVisualStateV1,
+} from "../lib/galaxyBirthVisualState";
+import {
+  advanceGalaxyBirthNarrative,
+  completeGalaxyBirthNarrative,
+  createGalaxyBirthNarrativeState,
+  galaxyBirthNarrativeReadyForHandoff,
+  ingestGalaxyBirthNarrativeState,
+  skipGalaxyBirthNarrative,
+  GALAXY_BIRTH_ART_SAMPLE_TIMING,
+  type GalaxyBirthNarrativePhase,
+  type GalaxyBirthNarrativeStateV2,
+} from "../lib/galaxyBirthNarrativeState";
 import {
   createAgentTheoryDecorativePlan,
   resolveAgentTheoryDepthStyle,
@@ -100,6 +155,12 @@ import {
   resolveResearchGalaxyContextComposition,
   type GalaxyContextRailMode,
 } from "./App17GalaxySpatialComposition";
+import { createPaper03AssetController } from "../visuals/galaxyDetails/createPaper03AssetController";
+import { createSolar05AssetController } from "../visuals/galaxyDetails/createSolar05AssetController";
+import type {
+  GalaxyDetailedAssetDiagnostics,
+  GalaxyDetailedAssetMode,
+} from "../visuals/galaxyDetails/galaxyDetailedAssets";
 
 export {
   resolveGalaxyContextRailWidth,
@@ -113,6 +174,7 @@ export type {
   GalaxyOverviewSceneFrame,
   ResearchGalaxyContextComposition,
 } from "./App17GalaxySpatialComposition";
+export type { GalaxyDetailedAssetMode } from "../visuals/galaxyDetails/galaxyDetailedAssets";
 
 export type App17GalaxyCommand = {
   kind: "reset" | "fit" | "top" | "enter-system" | "exit-system" | "reset-system" | "focus-paper" | "return-system-center" | "toggle-paper-inspection" | "agent-focus-overview" | "agent-restore-pose";
@@ -126,6 +188,66 @@ export type App17GalaxyCommand = {
 export type GalaxyVisualProfile = "analysis" | "agent-theory";
 
 export type GalaxyInteractionMode = "ambient" | "explore";
+
+export type GalaxyPresentationMode = "snapshot" | "birth-observer";
+
+export type GalaxyBirthObserverDiagnostics = GalaxyBirthCanvasDiagnostics & {
+  cameraFit: ReturnType<typeof solveGalaxyBirthCameraFit> | null;
+  cameraAppliedDistance: number;
+  cameraActualPrimary: ReturnType<typeof measureGalaxyBirthCameraProjection> | null;
+  cameraActualVisiblePrimary: ReturnType<typeof measureGalaxyBirthCameraProjection> | null;
+  cameraProjectionMeasuredAtPlaybackMs: number | null;
+  cameraFitSampleCount: number;
+  cameraReviewPoseFixed: boolean;
+  cameraLastRequest: string;
+  nebulaState: string;
+  runKey: string;
+  sequence: number;
+  stage: string;
+  status: string;
+  visualPaused: boolean;
+  narrativePhase: GalaxyBirthNarrativePhase;
+  authoritativeCheckpointId: number;
+  visualCheckpointId: number;
+  narrativeQueueLength: number;
+  ambientDustCount: number;
+  ambientCloudCount: number;
+  reviewGate: "static-A" | "none";
+  screenClarity: null | {
+    configuration: "before" | "after"; dpr: number; coreDiameterCssRange: number[];
+    neighborRejectedCount: number; overlapCount: number; maxConflictWeight: number;
+    backgroundCoreGain: number;
+  };
+  backgroundStarCount: number;
+  submittedPointsIncludingDecorative: number;
+  galaxyOpticalInstances: number;
+  galaxyOpticalFallback: string;
+  macroArt?: {
+    layoutFingerprint: string | null; armCounts: readonly number[];
+    resources: ReturnType<ReturnType<typeof createGalaxyBirthMacroArmLayer>["diagnostics"]>
+      | ReturnType<ReturnType<typeof createGalaxyBirthOrganicMacroLayer>["diagnostics"]> | null;
+    profile: string; dustOpacity: number; softLayers: { dust: boolean; optical: boolean; clouds: boolean;
+      macro: boolean; background: boolean };
+    actualGlobal: ReturnType<typeof measureGalaxyBirthCameraProjection> | null;
+    hotspotCatalogCount: number; hotspotInFrustumCount: number | null; hotspotOverlapGroupCount: number | null;
+  };
+  playbackTimeMs: number;
+  cameraOwner: "auto" | "manual";
+  particleUpdateMs: number;
+  attributePreparationMs: number;
+  /** CPU renderer submission includes buffer upload; not a GPU timer query. */
+  renderSubmissionMs: number;
+  ambientSemanticRole: "ambient-non-semantic";
+  p95ScreenSpeed: number;
+  finalConvergenceMs: number;
+  skipReason: string;
+  paper03PreviewLoadCount: 0;
+  solar05PreviewLoadCount: 0;
+  cameraFramingMode: "global" | "primary";
+  primaryHotspotId: string;
+  reviewFocusHotspotId: string;
+  released: boolean;
+};
 
 export type AgentTheoryQuality = "balanced" | "high";
 
@@ -224,6 +346,7 @@ export type GalaxyPaperInspectionVisualType =
   | "none"
   | "data-sphere"
   | "energy-core"
+  | "paper03-star"
   | "photosphere";
 
 export type GalaxyPaperVisualOwnerState = "none" | "acquiring" | "owned" | "releasing";
@@ -718,6 +841,7 @@ export type GalaxyPerformanceSnapshot = {
   p95BloomMs: number;
   gpuVendor: string;
   gpuRenderer: string;
+  detailedAssets: GalaxyDetailedAssetDiagnostics;
 };
 
 type App17GalaxyCanvasProps = {
@@ -728,6 +852,32 @@ type App17GalaxyCanvasProps = {
   selectedPaperId?: string;
   selectedPaperVisual?: GalaxyPaperVisualMetadata;
   visualMode: "nebula" | "galaxy";
+  presentationMode?: GalaxyPresentationMode;
+  birthVisualState?: GalaxyBirthVisualStateV1 | null;
+  birthMountMode?: "live-run" | "hydrate-latest";
+  birthHandoffPayload?: App17GalaxyPayload | null;
+  birthHandoffError?: string;
+  birthMotionPaused?: boolean;
+  birthCameraFitNonce?: number;
+  birthSkipNonce?: number;
+  birthObserverExpanded?: boolean;
+  birthObserverFramingMode?: "auto" | "global" | "primary";
+  /** Organic static review or committed result view: empty means hotspot-only global. */
+  birthReviewFocusHotspotId?: string;
+  /** Explicit production opt-in for an exact, completed snapshot. No live-run art promotion. */
+  resultPresentation?: GalaxyResultPresentation;
+  /** Fifth-stage sample only: never enabled by the production pipeline before visual approval. */
+  birthPresentationAdapter?: GalaxyBirthPresentationAdapter;
+  /** DEV-only completed-state A/B review. Absent in every production caller. */
+  birthReviewFixedCameraPose?: GalaxyCameraPose | null;
+  /** DEV Gate A only. Never passed by the pipeline, Agent or independent galaxy. */
+  birthReviewArtDirection?: {
+    gate: "static-A"; descriptors: readonly GalaxyBirthMorphologyDescriptor[]; clarity?: "before" | "after";
+    revision?: "macro-gate-A"; macroLayout?: GalaxyBirthMacroLayoutV1 | GalaxyBirthOrganicMacroLayout | null;
+    softLayers?: { dust: boolean; optical: boolean; clouds: boolean; macro: boolean; background: boolean };
+  };
+  onBirthDiagnostics?: (diagnostics: GalaxyBirthObserverDiagnostics) => void;
+  detailedAssetMode?: GalaxyDetailedAssetMode;
   command: App17GalaxyCommand;
   representativePapers?: HotspotEvidencePaperSnapshot[];
   onSelect: (hotspotId: string) => void;
@@ -1588,6 +1738,72 @@ function getCachedSceneData(
   return sceneData;
 }
 
+function buildGalaxyBirthObserverScene(
+  state: GalaxyBirthVisualStateV1,
+): App17SceneData {
+  const paperByIndex = new Map(state.papers.map((paper) => [paper.particleIndex, paper]));
+  const paperCapacity = Math.max(1, state.counts.paperTotal, state.papers.length);
+  const papers: App17ParticlePoint[] = Array.from({ length: paperCapacity }, (_, index) => {
+    const paper = paperByIndex.get(index);
+    const initial = paper?.initialPosition ?? { x: 0, y: 0, z: 0 };
+    const paperId = paper?.paperId ?? `__birth-empty-paper-${index}`;
+    return {
+      paperId,
+      topicKey: paper?.hotspotId ?? "__birth-unassigned",
+      x: initial.x * 2.35,
+      y: initial.y * 2.35,
+      z: initial.z * 2.35,
+      color: "#8493a8",
+      semanticColor: "#8493a8",
+      size: 1.8,
+      alpha: 0,
+      ...paperVisualVariation(paperId),
+    };
+  });
+  const hotspotCapacity = Math.max(64, state.hotspots.length, state.counts.protoHotspots);
+  const hotspots: App17RenderPoint[] = Array.from({ length: hotspotCapacity }, (_, index) => ({
+    id: `__birth-empty-hotspot-${index}`,
+    title: "",
+    field: "__birth",
+    topicId: index,
+    paperCount: 0,
+    color: "#78b9eb",
+    size: 0,
+    seed: index / Math.max(1, hotspotCapacity),
+    glowStrength: 0,
+    breathPeriodSeconds: 12,
+    breathAmplitudeScale: 0,
+    importance: 0,
+    displaySize: 0,
+    position: new THREE.Vector3(0, 0, 0),
+  }));
+  return {
+    kind: "app15",
+    papers,
+    hotspots,
+    orbitPositions: null,
+    camera: {
+      center: new THREE.Vector3(0, 0, 0),
+      distance: 7.2,
+      minDistance: 1.1,
+      maxDistance: 18,
+      azimuth: Math.PI / 4,
+      elevation: THREE.MathUtils.degToRad(18),
+      minElevation: THREE.MathUtils.degToRad(-80),
+      maxElevation: THREE.MathUtils.degToRad(88),
+      fitDistance: 7.2,
+      fitAzimuth: Math.PI / 4,
+      fitElevation: THREE.MathUtils.degToRad(18),
+      topDistance: 8.4,
+      topAzimuth: Math.PI / 2,
+      topElevation: THREE.MathUtils.degToRad(87.5),
+      zScale: 1,
+      autoRotate: false,
+      autoRotateAzimuthStep: 0,
+    },
+  };
+}
+
 function assignHotspotVisualMetrics(hotspots: App17RenderPoint[], kind: App17SceneData["kind"]) {
   const logCounts = hotspots.map((hotspot) => Math.log1p(Math.max(0, hotspot.paperCount)));
   const minLogCount = logCounts.length > 0 ? Math.min(...logCounts) : 0;
@@ -1613,6 +1829,23 @@ export function App17GalaxyCanvas({
   selectedPaperId = "",
   selectedPaperVisual,
   visualMode,
+  presentationMode = "snapshot",
+  birthVisualState = null,
+  birthMountMode = "hydrate-latest",
+  birthHandoffPayload = null,
+  birthHandoffError = "",
+  birthMotionPaused = false,
+  birthCameraFitNonce = 0,
+  birthSkipNonce = 0,
+  birthObserverExpanded = false,
+  birthObserverFramingMode = "auto",
+  birthReviewFocusHotspotId = "",
+  resultPresentation,
+  birthPresentationAdapter: reviewPresentationAdapter,
+  birthReviewFixedCameraPose,
+  birthReviewArtDirection: reviewArtDirection,
+  onBirthDiagnostics,
+  detailedAssetMode = "native",
   command,
   representativePapers = [],
   onSelect,
@@ -1648,6 +1881,19 @@ export function App17GalaxyCanvas({
   onReady,
   onRuntimeError,
 }: App17GalaxyCanvasProps) {
+  const birthResultBrowser = Boolean(resultPresentation
+    && presentationMode === "birth-observer" && birthMountMode === "hydrate-latest"
+    && payload.ready && resultPresentation.payload === payload
+    && resultPresentation.snapshotId === payload.snapshotId
+    && resultPresentation.visual === birthVisualState
+    && birthVisualState?.status === "committed" && !birthVisualState.temporary);
+  const birthPresentationAdapter = birthResultBrowser ? resultPresentation!.adapter : reviewPresentationAdapter;
+  const birthReviewArtDirection = useMemo<App17GalaxyCanvasProps["birthReviewArtDirection"]>(() => birthResultBrowser ? {
+    gate: "static-A", revision: "macro-gate-A", clarity: "after",
+    macroLayout: resultPresentation!.macroLayout,
+    descriptors: Array.from(resultPresentation!.macroLayout.morphologyDescriptors.values()),
+    softLayers: { dust: true, optical: true, clouds: true, macro: true, background: true },
+  } : reviewArtDirection, [birthResultBrowser, resultPresentation, reviewArtDirection]);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const labelCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const selectedIdRef = useRef(selectedId);
@@ -1685,6 +1931,30 @@ export function App17GalaxyCanvas({
   const onFirstFrameRef = useRef(onFirstFrame);
   const onReadyRef = useRef(onReady);
   const onRuntimeErrorRef = useRef(onRuntimeError);
+  const birthVisualStateRef = useRef(birthVisualState);
+  const birthHandoffPayloadRef = useRef(birthHandoffPayload);
+  const birthMotionPausedRef = useRef(birthMotionPaused);
+  const birthCameraFitNonceRef = useRef(birthCameraFitNonce);
+  const birthSkipNonceRef = useRef(birthSkipNonce);
+  const birthObserverExpandedRef = useRef(birthObserverExpanded);
+  const birthObserverFramingModeRef = useRef(birthObserverFramingMode);
+  const birthReviewFocusHotspotIdRef = useRef(birthReviewFocusHotspotId);
+  const birthPresentationAdapterRef = useRef(birthPresentationAdapter);
+  const birthReviewFixedCameraPoseRef = useRef(birthReviewFixedCameraPose);
+  const birthReviewArtDirectionRef = useRef(birthReviewArtDirection);
+  const birthStaticGate = birthResultBrowser || (import.meta.env.DEV && birthReviewArtDirection?.gate === "static-A");
+  const birthArtSample = birthResultBrowser || (import.meta.env.DEV && Boolean(birthPresentationAdapter));
+  const onBirthDiagnosticsRef = useRef(onBirthDiagnostics);
+  const birthObserverControllerRef = useRef<{
+    applyPreview: (state: GalaxyBirthVisualStateV1) => void;
+    applyHandoff: (state: GalaxyBirthVisualStateV1, payload: App17GalaxyPayload) => void;
+    markHandoffFailure: (message: string) => void;
+    fitCamera: () => void;
+    skipNarrative: () => void;
+    setExpanded: (expanded: boolean) => void;
+    setFramingMode: (mode: "auto" | "global" | "primary") => void;
+    setReviewFocusHotspot: (hotspotId: string) => void;
+  } | null>(null);
   const resetDiagnosticsRef = useRef<(() => void) | null>(null);
   const invalidateRef = useRef<(() => void) | null>(null);
   const refreshSystemRef = useRef<(() => void) | null>(null);
@@ -1709,10 +1979,87 @@ export function App17GalaxyCanvas({
     distance: number;
   } | null>(null);
 
+  const birthRunIdentity = birthVisualState
+    ? galaxyBirthRunKey(birthVisualState.runKey)
+    : "birth-observer-missing-run";
+  const scenePayloadDependency = presentationMode === "snapshot" ? payload : null;
+  const sceneFarBackgroundDependency = presentationMode === "snapshot" ? farBackgroundPayload : null;
+  const sceneSnapshotDependency = presentationMode === "snapshot"
+    ? payload.snapshotId
+    : birthRunIdentity;
   const sceneData = useMemo(
-    () => getCachedSceneData(payload, visualMode, visualProfile),
-    [payload, visualMode, visualProfile],
+    () => presentationMode === "birth-observer" && birthVisualState
+      ? buildGalaxyBirthObserverScene(birthVisualState)
+      : getCachedSceneData(payload, visualMode, visualProfile),
+    [birthRunIdentity, presentationMode, scenePayloadDependency, visualMode, visualProfile],
   );
+
+  useEffect(() => {
+    birthVisualStateRef.current = birthVisualState;
+    if (birthVisualState) birthObserverControllerRef.current?.applyPreview(birthVisualState);
+  }, [birthVisualState]);
+
+  useEffect(() => {
+    birthPresentationAdapterRef.current = birthPresentationAdapter;
+    invalidateRef.current?.();
+  }, [birthPresentationAdapter]);
+
+  useEffect(() => {
+    birthReviewFixedCameraPoseRef.current = birthReviewFixedCameraPose;
+    if (import.meta.env.DEV && presentationMode === "birth-observer") invalidateRef.current?.();
+  }, [birthReviewFixedCameraPose, presentationMode]);
+
+  useEffect(() => {
+    birthReviewArtDirectionRef.current = birthReviewArtDirection;
+    invalidateRef.current?.();
+  }, [birthReviewArtDirection]);
+
+  useEffect(() => {
+    birthHandoffPayloadRef.current = birthHandoffPayload;
+    if (birthVisualState && birthHandoffPayload) {
+      birthObserverControllerRef.current?.applyHandoff(birthVisualState, birthHandoffPayload);
+    }
+  }, [birthHandoffPayload, birthVisualState]);
+
+  useEffect(() => {
+    birthMotionPausedRef.current = birthMotionPaused;
+    invalidateRef.current?.();
+  }, [birthMotionPaused]);
+
+  useEffect(() => {
+    if (birthCameraFitNonceRef.current === birthCameraFitNonce) return;
+    birthCameraFitNonceRef.current = birthCameraFitNonce;
+    birthObserverControllerRef.current?.fitCamera();
+  }, [birthCameraFitNonce]);
+
+  useEffect(() => {
+    if (birthSkipNonceRef.current === birthSkipNonce) return;
+    birthSkipNonceRef.current = birthSkipNonce;
+    birthObserverControllerRef.current?.skipNarrative();
+  }, [birthSkipNonce]);
+
+  useEffect(() => {
+    birthObserverExpandedRef.current = birthObserverExpanded;
+    birthObserverControllerRef.current?.setExpanded(birthObserverExpanded);
+  }, [birthObserverExpanded]);
+
+  useEffect(() => {
+    birthObserverFramingModeRef.current = birthObserverFramingMode;
+    birthObserverControllerRef.current?.setFramingMode(birthObserverFramingMode);
+  }, [birthObserverFramingMode]);
+
+  useEffect(() => {
+    birthReviewFocusHotspotIdRef.current = birthReviewFocusHotspotId;
+    birthObserverControllerRef.current?.setReviewFocusHotspot(birthReviewFocusHotspotId);
+  }, [birthReviewFocusHotspotId]);
+
+  useEffect(() => {
+    onBirthDiagnosticsRef.current = onBirthDiagnostics;
+  }, [onBirthDiagnostics]);
+
+  useEffect(() => {
+    if (birthHandoffError) birthObserverControllerRef.current?.markHandoffFailure(birthHandoffError);
+  }, [birthHandoffError]);
 
   useLayoutEffect(() => {
     activeControllerRef.current?.(active);
@@ -1939,7 +2286,7 @@ export function App17GalaxyCanvas({
       ? buildApp15TheoryHotspots(farBackgroundPayload)
       : sceneData.hotspots;
 
-    const environmentStarLayer = createEnvironmentStarLayer(currentPixelRatio);
+    const environmentStarLayer = createEnvironmentStarLayer(currentPixelRatio, birthStaticGate);
     scene.add(environmentStarLayer.object);
     const agentTheoryDecorativeLayer = visualProfile === "agent-theory"
       ? createAgentTheoryDecorativeLayer(
@@ -1973,11 +2320,73 @@ export function App17GalaxyCanvas({
       root.add(agentTheoryDynamicFocusLayer.object);
     }
 
+    const birthAmbientDustLayer = presentationMode === "birth-observer"
+      ? createGalaxyBirthAmbientDustLayer(birthArtSample ? 1_984 : 2_048, currentPixelRatio, birthArtSample)
+      : null;
+    if (birthAmbientDustLayer) root.add(birthAmbientDustLayer.object);
+    const birthNebulaLayer = birthArtSample ? createGalaxyBirthNebulaLayer(
+      birthStaticGate ? { direction: "local-filaments", onState: () => invalidateRef.current?.() } : undefined,
+    ) : null;
+    const birthOpticalLayer = birthStaticGate ? createGalaxyBirthOpticalLayer() : null;
+    const birthMacroArmLayer = birthStaticGate && birthReviewArtDirectionRef.current?.revision === "macro-gate-A"
+      ? createGalaxyBirthMacroArmLayer() : null;
+    if (birthMacroArmLayer) root.add(birthMacroArmLayer.object);
+    const birthOrganicMacroLayer = birthStaticGate && birthReviewArtDirectionRef.current?.revision === "macro-gate-A"
+      ? createGalaxyBirthOrganicMacroLayer() : null;
+    if (birthOrganicMacroLayer) root.add(birthOrganicMacroLayer.object);
+    let birthCatalogDescriptors = birthReviewArtDirectionRef.current?.descriptors;
+    let birthCatalogMacro: GalaxyBirthMacroLayoutV1 | GalaxyBirthOrganicMacroLayout | null | undefined;
+    const syncBirthReviewCatalog = () => {
+      const direction = birthReviewArtDirectionRef.current;
+      if (direction?.descriptors !== birthCatalogDescriptors) {
+        birthCatalogDescriptors = direction?.descriptors;
+        birthOpticalLayer?.setCatalog(direction?.descriptors ?? []);
+        birthNebulaLayer?.setLocalCatalog(direction?.descriptors ?? []);
+      }
+      if (direction?.macroLayout !== birthCatalogMacro) {
+        birthCatalogMacro = direction?.macroLayout;
+        const macro = birthCatalogMacro;
+        const organic = isGalaxyBirthOrganicMacroLayout(macro) ? macro : null;
+        const legacy = macro && !("kind" in macro) ? macro : null;
+        birthOrganicMacroLayer?.setLayout(organic);
+        birthOrganicMacroLayer?.setFineStarsVisible(!organicHotspotReview());
+        birthMacroArmLayer?.setLayout(legacy ? { scale: legacy.globalScale, armCount: 4,
+          innerRadius: legacy.innerRadiusFraction, outerRadius: legacy.outerRadiusFraction, spiralCoefficient: legacy.armPitch } : null);
+      }
+    };
+    if (birthOpticalLayer) {
+      birthOpticalLayer.setCatalog(birthReviewArtDirectionRef.current?.descriptors ?? []);
+      root.add(birthOpticalLayer.object);
+      birthNebulaLayer?.setLocalCatalog(birthReviewArtDirectionRef.current?.descriptors ?? []);
+    }
+    const previousShaderError = renderer.debug.onShaderError;
+    if (birthNebulaLayer) {
+      root.add(birthNebulaLayer.object);
+      renderer.debug.onShaderError = (gl, program, vertexShader, fragmentShader) => {
+        if (gl.getShaderSource(fragmentShader)?.includes("SIDERA_GALAXY_BIRTH_NEBULA_SHADER")) {
+          birthNebulaLayer.fail(gl.getShaderInfoLog(fragmentShader) || gl.getProgramInfoLog(program) || "nebula-shader-failed");
+        } else if (birthOpticalLayer && gl.getShaderSource(fragmentShader)?.includes("SIDERA_GALAXY_BIRTH_OPTICAL_SHADER")) {
+          birthOpticalLayer.fail(gl.getShaderInfoLog(fragmentShader) || gl.getProgramInfoLog(program) || "optical-shader-failed");
+        } else if (birthMacroArmLayer && gl.getShaderSource(fragmentShader)?.includes("SIDERA_GALAXY_BIRTH_MACRO_ARM_SHADER")) {
+          birthMacroArmLayer.fail(gl.getShaderInfoLog(fragmentShader) || gl.getProgramInfoLog(program) || "macro-arm-shader-failed");
+        } else if (birthOrganicMacroLayer && gl.getShaderSource(fragmentShader)?.includes("SIDERA_GALAXY_BIRTH_ORGANIC_MACRO_SHADER")) {
+          birthOrganicMacroLayer.fail(gl.getShaderInfoLog(fragmentShader) || gl.getProgramInfoLog(program) || "organic-macro-shader-failed");
+        } else if (previousShaderError) {
+          previousShaderError(gl, program, vertexShader, fragmentShader);
+        } else {
+          console.error("Sidera shader failed", gl.getProgramInfoLog(program), gl.getShaderInfoLog(fragmentShader));
+        }
+      };
+      void birthNebulaLayer.load();
+    }
+
     const paperLayer = createPaperLayer(
       sceneData.papers,
       currentPixelRatio,
       sceneData.kind,
       visualProfile,
+      presentationMode === "birth-observer",
+      birthStaticGate,
     );
     root.add(paperLayer.object);
 
@@ -1989,8 +2398,186 @@ export function App17GalaxyCanvas({
       currentPixelRatio,
       sceneData.kind,
       visualProfile,
+      presentationMode === "birth-observer",
     );
     root.add(hotspotLayer.object);
+    const birthLineageLayer = presentationMode === "birth-observer"
+      ? createGalaxyBirthLineageLayer(512)
+      : null;
+    if (birthLineageLayer) root.add(birthLineageLayer.object);
+    let birthRegistry: GalaxyBirthCanvasRegistry | null = null;
+    let birthNarrative: GalaxyBirthNarrativeStateV2 | null = null;
+    const birthPlaybackClock = createGalaxyBirthPlaybackClock(performance.now());
+    let birthDensity = createGalaxyBirthDensityState(birthRunIdentity);
+    const birthMacroReview = () => birthStaticGate && birthReviewArtDirectionRef.current?.revision === "macro-gate-A";
+    const organicHotspotReview = () => birthMacroReview()
+      && birthRegistry?.presentationAdapter?.mode === "artistic-galaxy"
+      && birthCatalogMacro !== null && birthCatalogMacro !== undefined
+       && "kind" in birthCatalogMacro
+       && (birthCatalogMacro.kind === "organic-v2" || birthCatalogMacro.kind === "organic-v3");
+    const organicV3Review = () => organicHotspotReview()
+      && birthCatalogMacro !== null && birthCatalogMacro !== undefined
+      && "kind" in birthCatalogMacro && birthCatalogMacro.kind === "organic-v3";
+    const organicReviewFocus = (): GalaxyBirthOrganicReviewFocus => {
+      const hotspotId = birthReviewFocusHotspotIdRef.current;
+      return organicHotspotReview() && hotspotId && birthCatalogMacro?.hotspots.has(hotspotId)
+        ? { mode: "hotspot", hotspotId } : { mode: "global" };
+    };
+    const birthCrispProfile = () => birthMacroReview() && birthReviewArtDirectionRef.current?.clarity !== "before" ? "macro-crisp" as const : "refined" as const;
+    const birthClarityEnabled = () => birthStaticGate && (birthMacroReview() || birthReviewArtDirectionRef.current?.clarity !== "before");
+    let birthClarityApplied = birthClarityEnabled();
+    let birthAppliedProfile = birthCrispProfile();
+    let birthActualGlobal: ReturnType<typeof measureGalaxyBirthCameraProjection> | null = null;
+    let birthHotspotVisibility: ReturnType<typeof measureGalaxyBirthOrganicHotspotVisibility> | null = null;
+    let birthProjectedDiameters = new Map<string, number>();
+    const birthScreenStyles = new Map<string, ReturnType<typeof resolveGalaxyBirthScreenPresentation>>();
+    let birthCoreDiameterRange = [0, 0];
+    let birthClarityFading = false;
+    let birthClaritySelectionPending = false;
+    const birthProjectedPoint = new THREE.Vector3();
+    let birthTrailOpacity = 0;
+    let birthParticleUpdateMs = 0;
+    let birthAttributePreparationMs = 0;
+    let birthRenderSubmissionMs = 0;
+    let birthLastDiagnosticWallMs = -Infinity;
+    let birthCameraState = createGalaxyBirthCameraState(birthRunIdentity, {
+      expanded: birthObserverExpandedRef.current,
+    });
+    let birthPrimaryHotspotId = "";
+    let birthLastCameraFit: ReturnType<typeof solveGalaxyBirthCameraFit> | null = null;
+    let birthLastCameraRequest = "initial";
+    let birthLastPendingAttempt = -Infinity;
+    let birthAppliedDistance = cameraPreset.distance;
+    let birthActualPrimary: ReturnType<typeof measureGalaxyBirthCameraProjection> | null = null;
+    let birthActualVisiblePrimary: ReturnType<typeof measureGalaxyBirthCameraProjection> | null = null;
+    let birthLastProjectionMeasureAt = Number.NEGATIVE_INFINITY;
+    let birthProjectionMeasuredAtPlaybackMs: number | null = null;
+    let birthFitSampleCount = 0;
+    let birthPresentationFitAtMs: number | null = null;
+    let birthP95ScreenSpeed = 0;
+    let birthFinalReadyAtMs = 0;
+    let lastBirthDiagnosticsSignature = "";
+    const publishBirthDiagnostics = (released = false, flushStaticSelection = false) => {
+      if (!birthRegistry) return;
+      const diagnosticWallMs = performance.now();
+      if (!released && !flushStaticSelection && diagnosticWallMs - birthLastDiagnosticWallMs < 250) return;
+      birthLastDiagnosticWallMs = diagnosticWallMs;
+      const frame = readGalaxyBirthCanvasFrame(birthRegistry, { borrow: true });
+      const diagnostics: GalaxyBirthObserverDiagnostics = {
+        cameraFit: birthLastCameraFit,
+        cameraAppliedDistance: birthAppliedDistance,
+        cameraActualPrimary: birthActualPrimary,
+        cameraActualVisiblePrimary: birthActualVisiblePrimary,
+        cameraProjectionMeasuredAtPlaybackMs: birthProjectionMeasuredAtPlaybackMs,
+        cameraFitSampleCount: birthFitSampleCount,
+        cameraReviewPoseFixed: import.meta.env.DEV && Boolean(birthReviewFixedCameraPoseRef.current),
+        cameraLastRequest: birthLastCameraRequest,
+        nebulaState: birthNebulaLayer ? String(birthNebulaLayer.diagnostics().status) : "disabled",
+        ...frame.diagnostics,
+        runKey: birthRegistry.runKey,
+        sequence: birthRegistry.sequence,
+        stage: birthRegistry.stage,
+        status: birthRegistry.status,
+        visualPaused: birthMotionPausedRef.current,
+        narrativePhase: birthNarrative?.phase ?? "chaos",
+        authoritativeCheckpointId: birthNarrative?.authoritativeCheckpointId ?? 0,
+        visualCheckpointId: birthNarrative?.visualCheckpointId ?? 0,
+        narrativeQueueLength: (birthNarrative?.queuedAnchors.length ?? 0) + (birthNarrative?.activeAnchor ? 1 : 0),
+        ambientDustCount: birthAmbientDustLayer?.count ?? 0,
+        ambientCloudCount: birthNebulaLayer?.diagnostics().instanceCount ?? birthAmbientDustLayer?.cloudCount ?? 0,
+        reviewGate: birthStaticGate ? "static-A" : "none",
+        screenClarity: birthStaticGate ? {
+          configuration: birthReviewArtDirectionRef.current?.clarity ?? "after", dpr: renderer.getPixelRatio(),
+          coreDiameterCssRange: birthCoreDiameterRange,
+          neighborRejectedCount: birthDensity.neighborRejectedCount, overlapCount: birthDensity.overlapCount,
+          maxConflictWeight: birthDensity.maxConflictWeight,
+          backgroundCoreGain: birthClarityApplied ? GALAXY_BIRTH_BACKGROUND_CORE_GAIN : 1,
+        } : null,
+        backgroundStarCount: environmentStarLayer.object.visible ? APP17_ENVIRONMENT_STAR_COUNT : 0,
+        submittedPointsIncludingDecorative: renderer.info.render.points,
+        galaxyOpticalInstances: birthOpticalLayer?.object.visible ? birthOpticalLayer.object.count : 0,
+        galaxyOpticalFallback: birthOpticalLayer?.diagnostics().fallbackReason ?? "",
+        macroArt: birthMacroReview() ? {
+          layoutFingerprint: birthCatalogMacro?.layoutFingerprint ?? null,
+          armCounts: birthCatalogMacro?.diagnostics.armCounts ?? [],
+          resources: birthCatalogMacro && "kind" in birthCatalogMacro
+            ? birthOrganicMacroLayer?.diagnostics() ?? null : birthMacroArmLayer?.diagnostics() ?? null,
+          profile: birthAppliedProfile, dustOpacity: birthAmbientDustLayer?.getOpacity() ?? 0,
+          softLayers: birthReviewArtDirectionRef.current?.softLayers ?? {
+            dust: true, optical: true, clouds: true, macro: true, background: true,
+          },
+          actualGlobal: birthActualGlobal,
+          hotspotCatalogCount: birthHotspotVisibility?.catalogCount ?? birthCatalogMacro?.hotspots.size ?? 0,
+          hotspotInFrustumCount: birthHotspotVisibility?.inFrustumCount ?? null,
+          hotspotOverlapGroupCount: birthHotspotVisibility?.overlapGroupCount ?? null,
+        } : undefined,
+        playbackTimeMs: birthPlaybackClock.nowMs,
+        cameraOwner: birthCameraState.owner,
+        particleUpdateMs: birthParticleUpdateMs,
+        attributePreparationMs: birthAttributePreparationMs,
+        renderSubmissionMs: birthRenderSubmissionMs,
+        ambientSemanticRole: "ambient-non-semantic",
+        p95ScreenSpeed: birthP95ScreenSpeed,
+        finalConvergenceMs: birthNarrative?.convergenceCompletedAtMs && birthNarrative.convergenceStartedAtMs
+          ? Math.max(0, birthNarrative.convergenceCompletedAtMs - birthNarrative.convergenceStartedAtMs)
+          : 0,
+        skipReason: birthNarrative?.skipReason ?? "",
+        paper03PreviewLoadCount: 0,
+        solar05PreviewLoadCount: 0,
+        cameraFramingMode: birthCameraState.mode,
+        primaryHotspotId: birthPrimaryHotspotId,
+        reviewFocusHotspotId: organicReviewFocus().mode === "hotspot" ? birthReviewFocusHotspotIdRef.current : "",
+        released,
+      };
+      const signature = JSON.stringify(diagnostics);
+      if (!released && signature === lastBirthDiagnosticsSignature) return;
+      lastBirthDiagnosticsSignature = signature;
+      onBirthDiagnosticsRef.current?.(diagnostics);
+    };
+    const applyBirthFrame = () => {
+      if (!birthRegistry) return;
+      const attributeStart = performance.now();
+      const frame = readGalaxyBirthCanvasFrame(birthRegistry, { borrow: true });
+      paperLayer.applyBirthFrame(frame.papers,
+        birthArtSample && birthCameraState.mode === "primary" ? birthPrimaryHotspotId : "",
+        birthClarityEnabled() ? birthScreenStyles : undefined);
+      const organicCatalog = organicHotspotReview() && birthCatalogMacro && "kind" in birthCatalogMacro
+        ? birthCatalogMacro.sourceHotspots : undefined;
+      hotspotLayer.applyBirthFrame(frame.hotspots);
+      if (organicCatalog) applyOrganicReviewHotspotStyles(hotspotLayer.pickObject, frame.hotspots,
+        organicCatalog, birthReviewFocusHotspotIdRef.current);
+      birthLineageLayer?.setRelations(frame.lineage);
+      birthAttributePreparationMs = performance.now() - attributeStart;
+      publishBirthDiagnostics();
+    };
+    if (presentationMode === "birth-observer" && birthVisualStateRef.current) {
+      const initialNarrative = createGalaxyBirthNarrativeState(
+        birthVisualStateRef.current,
+        birthPlaybackClock.nowMs,
+        {
+          mode: birthMountMode,
+          reduceMotion,
+          timing: birthArtSample ? GALAXY_BIRTH_ART_SAMPLE_TIMING : undefined,
+        },
+      );
+      birthNarrative = initialNarrative.state;
+      birthRegistry = createGalaxyBirthCanvasRegistry(
+        initialNarrative.applyState ?? birthVisualStateRef.current,
+        birthPlaybackClock.nowMs,
+        { hydrateLatest: birthMountMode === "hydrate-latest", reduceMotion,
+          presentationAdapter: birthArtSample ? birthPresentationAdapterRef.current : undefined },
+      );
+      birthCameraState = createGalaxyBirthCameraState(birthRegistry.runKey, {
+        phase: birthNarrative.phase,
+        expanded: birthObserverExpandedRef.current,
+      });
+      if (birthMacroReview()) birthCameraState = reduceGalaxyBirthCameraState(birthCameraState, {
+        type: "mode", runKey: birthCameraState.runKey, mode: birthObserverFramingModeRef.current === "primary" ? "primary" : "global",
+      });
+      syncBirthReviewCatalog();
+      if (organicHotspotReview()) setGalaxyBirthPaperDensity(birthRegistry, new Map(), true);
+      applyBirthFrame();
+    }
     const applyAgentTheoryFocusVisual = (
       focusState: AgentTheoryFocusVisualState | null,
     ) => {
@@ -2037,6 +2624,22 @@ export function App17GalaxyCanvas({
     scene.add(focusSprite);
     const paperInspectionVisual = createPaperInspectionVisual(visualProfile);
     scene.add(paperInspectionVisual.object);
+    const paper03AssetController = createPaper03AssetController(
+      detailedAssetMode,
+      renderer,
+      camera,
+    );
+    scene.add(paper03AssetController.object);
+    const solar05AssetController = createSolar05AssetController(
+      detailedAssetMode,
+      renderer,
+      scene,
+      camera,
+    );
+    let activePaper03VisualState = paper03AssetController.getVisualState();
+    const getActivePaperInspectionVisualState = () => (
+      activePaper03VisualState ?? paperInspectionVisual.getVisualState()
+    );
     const focusViewPosition = new THREE.Vector3();
     const systemCenterViewPosition = new THREE.Vector3();
     const systemWorldScale = new THREE.Vector3(1, 1, 1);
@@ -2092,6 +2695,146 @@ export function App17GalaxyCanvas({
       lastY: 0,
       pauseUntil: 0,
       viewMode: "overview",
+    };
+    let birthLastAutoFitCheckpoint = 0;
+    let birthLastNarrativeCameraUpdateAtMs = 0;
+    let birthExpanded = birthObserverExpandedRef.current;
+    let pendingBirthHandoff: {
+      state: GalaxyBirthVisualStateV1;
+      payload: App17GalaxyPayload;
+      prepared: GalaxyBirthPreparedHandoff | null;
+    } | null = null;
+
+    const birthObserverFit = (force = false, immediate = false) => {
+      if (!birthRegistry || presentationMode !== "birth-observer") return false;
+      if (!force && birthCameraState.owner !== "auto") return false;
+      const frame = readGalaxyBirthCanvasFrame(birthRegistry);
+      const visiblePapers = frame.papers
+        .filter((paper) => paper.alpha > 0.01 || paper.targetAlpha > 0.01);
+      const authoritativeState = birthNarrative?.authoritativeState ?? birthVisualStateRef.current;
+      const requestedFocus = organicReviewFocus();
+      birthPrimaryHotspotId = requestedFocus.mode === "hotspot" ? requestedFocus.hotspotId : authoritativeState?.hotspots
+        .filter((hotspot) => hotspot.targetPosition)
+        .slice()
+        .sort((left, right) => right.paperCount - left.paperCount || left.hotspotId.localeCompare(right.hotspotId))[0]
+        ?.hotspotId ?? birthPrimaryHotspotId;
+      const primaryPapers = birthPrimaryHotspotId
+        ? (requestedFocus.mode === "hotspot" ? frame.papers : visiblePapers)
+          .filter((paper) => paper.hotspotId === birthPrimaryHotspotId)
+        : [];
+      const framingPapers = birthCameraState.mode === "primary"
+        ? primaryPapers
+        : visiblePapers;
+      const macroGlobal = birthMacroReview() && birthCameraState.mode === "global"
+        ? birthReviewArtDirectionRef.current?.macroLayout : null;
+      const positions = macroGlobal ? ("kind" in macroGlobal
+        ? organicMacroFramingPositions(macroGlobal) : galaxyBirthMacroFramingPositions(macroGlobal)).map((p) => ({
+        x: p.x * 0.0047, y: p.y * 0.0047, z: p.z * 0.0047,
+      })) : framingPapers.map((paper) => paper.position);
+      if (positions.length === 0 && birthArtSample && birthCameraState.mode === "global") {
+        for (let index = 0; index < 160; index++) {
+          const p = sampleNebulaBirthPosition(`opening-frame-${index}`);
+          positions.push({ x: p[0], y: p[1], z: p[2] });
+        }
+      }
+      if (positions.length === 0) {
+        birthFitSampleCount = 0;
+        birthLastCameraRequest = "waiting-for-framing-sample";
+        return false;
+      }
+      birthFitSampleCount = positions.length;
+      const xs = positions.map((position) => position.x).sort((a, b) => a - b);
+      const ys = positions.map((position) => position.y).sort((a, b) => a - b);
+      const zs = positions.map((position) => position.z).sort((a, b) => a - b);
+      const middle = (values: number[]) => values[Math.floor((values.length - 1) / 2)] ?? 0;
+      const primaryFraming = birthCameraState.mode === "primary" && primaryPapers.length > 0;
+      const primaryCenter = frame.hotspots.find((hotspot) => hotspot.hotspotId === birthPrimaryHotspotId)?.position;
+      const center = macroGlobal ? new THREE.Vector3(0, 0, 0) : primaryFraming && primaryCenter
+        ? new THREE.Vector3(primaryCenter.x, primaryCenter.y, primaryCenter.z)
+        : new THREE.Vector3(middle(xs), middle(ys), middle(zs));
+      root.updateMatrixWorld(true);
+      // Gate A is a static composition, not the future orbit director. Use a
+      // readable disc view only on an explicit/automatic fit, never while manual.
+      if (birthStaticGate && primaryFraming && (birthRegistry.presentationAdapter?.mode === "artistic-morphology"
+        || birthRegistry.presentationAdapter?.mode === "artistic-galaxy")
+        && !birthReviewFixedCameraPoseRef.current) {
+        const descriptor = birthReviewArtDirectionRef.current?.descriptors.find((item) => item.hotspotId === birthPrimaryHotspotId);
+        if (descriptor) {
+          const view = galaxyBirthMorphologyReadableView(descriptor).direction;
+          const direction = new THREE.Vector3(view.x, view.y, view.z).transformDirection(root.matrixWorld);
+          orbit.azimuth = Math.atan2(direction.y, direction.x);
+          orbit.elevation = Math.asin(THREE.MathUtils.clamp(direction.z, -1, 1));
+        }
+      }
+      if (macroGlobal && !birthReviewFixedCameraPoseRef.current) {
+        orbit.azimuth = Math.PI / 4;
+        orbit.elevation = THREE.MathUtils.degToRad(55);
+      }
+      const fitted = solveGalaxyBirthCameraFit({
+        positions, center, azimuth: orbit.azimuth, elevation: orbit.elevation,
+        fovDegrees: camera.getEffectiveFOV(), aspect: camera.aspect,
+        mode: primaryFraming ? "primary" : "global", near: camera.near,
+        hotspotCenters: macroGlobal ? [...positions, ...frame.hotspots.map((hotspot) => hotspot.position)]
+          : frame.hotspots.map((hotspot) => hotspot.position),
+        worldMatrix: root.matrixWorld.elements,
+      });
+      birthLastCameraFit = fitted;
+      if (!fitted.ready) return false;
+      camera.near = fitted.near;
+      camera.far = fitted.far;
+      camera.updateProjectionMatrix();
+      center.set(fitted.center.x, fitted.center.y, fitted.center.z);
+      cameraPreset.minDistance = fitted.minDistance;
+      cameraPreset.maxDistance = fitted.maxDistance;
+      const targetDistance = fitted.distance;
+      cameraPreset.center.copy(center);
+      cameraPreset.distance = targetDistance;
+      cameraPreset.fitDistance = targetDistance;
+      if (immediate || reduceMotion || birthStaticGate) {
+        orbit.center.copy(center);
+        orbit.distance = targetDistance;
+        orbit.targetDistance = targetDistance;
+        orbit.transition = null;
+      } else {
+        startOrbitTransition(
+          orbit,
+          "fit",
+          center,
+          targetDistance,
+          orbit.azimuth,
+          orbit.elevation,
+          birthPlaybackClock.nowMs,
+          primaryFraming ? 1_800 : force ? 650 : 1_400,
+        );
+      }
+      overviewFramingMode = "fit";
+      // A static Gate A scene may stop rendering immediately after this fit.
+      // Force its one rendered-camera projection sample to describe the new
+      // layout/pose instead of retaining the previous comparison's numbers.
+      if (birthStaticGate) birthLastProjectionMeasureAt = Number.NEGATIVE_INFINITY;
+      invalidate(false);
+      return true;
+    };
+    const applyBirthCameraRequest = (immediate = false) => {
+      if (birthPresentationFitAtMs !== null && birthPlaybackClock.nowMs < birthPresentationFitAtMs) return;
+      const request = birthCameraState.pendingFit;
+      if (!request) return;
+      if (!immediate && !birthStaticGate && birthPlaybackClock.nowMs - birthLastPendingAttempt < 100) return;
+      birthLastPendingAttempt = birthPlaybackClock.nowMs;
+      birthLastCameraRequest = request.reason;
+      if (request.kind === "preserve-projection" && request.fromViewport && birthCameraState.viewport) {
+        const adjusted = preserveGalaxyBirthCameraProjection(
+          captureOrbitPose(orbit), request.fromViewport, birthCameraState.viewport, camera.getEffectiveFOV(),
+        );
+        orbit.distance = adjusted.distance;
+        orbit.targetDistance = adjusted.distance;
+        orbit.transition = null;
+      } else {
+        if (!birthObserverFit(false, immediate || reduceMotion)) return;
+      }
+      birthCameraState = reduceGalaxyBirthCameraState(birthCameraState, {
+        type: "consume-fit", runKey: birthCameraState.runKey, revision: request.revision,
+      });
     };
     const publishCameraPose = () => {
       if (exploration.state !== "overview" || paperJourney.getState() !== "idle") return;
@@ -2933,6 +3676,7 @@ export function App17GalaxyCanvas({
     }
 
     function getEnvironmentMotion(): GalaxyEnvironmentMotion {
+      if (birthStaticGate) return "none";
       return !reduceMotion && fullscreenBlend > 0.001 ? "twinkle" : "none";
     }
 
@@ -2948,6 +3692,7 @@ export function App17GalaxyCanvas({
     }
 
     function getEnvironmentStarCount() {
+      if (birthStaticGate) return environmentStarLayer.object.visible ? APP17_ENVIRONMENT_STAR_COUNT : 0;
       if (fullscreenBlend <= 0.001) return 0;
       const systemBlend = smoothStepRange(0.55, 1, exploration.blend);
       return Math.round(APP17_ENVIRONMENT_STAR_COUNT * THREE.MathUtils.lerp(1, APP17_ENVIRONMENT_SYSTEM_RATIO, systemBlend));
@@ -2967,6 +3712,7 @@ export function App17GalaxyCanvas({
     }
 
     function getEnvironmentSourceCounts() {
+      if (birthStaticGate) return { micro: getEnvironmentStarCount(), compact: 0, anchor: 0 };
       const activeRatio = getEnvironmentStarCount() / APP17_ENVIRONMENT_STAR_COUNT;
       return {
         micro: Math.round(APP17_ENVIRONMENT_MICRO_COUNT * activeRatio),
@@ -5753,7 +6499,9 @@ export function App17GalaxyCanvas({
       const paperVisualState = systemResources?.cloudLayer.getVisualState();
       const representativeVisualState = systemResources?.representativeLayer?.getVisualState();
       const orbitVisualState = systemResources?.orbitLayer?.getVisualState();
-      const inspectionVisualState = paperInspectionVisual.getVisualState();
+      const inspectionVisualState = getActivePaperInspectionVisualState();
+      const paperAssetDiagnostics = paper03AssetController.getDiagnostics();
+      const solarAssetDiagnostics = solar05AssetController.getDiagnostics();
       const representativeEnergyVisualState = inspectionVisualState.visualType === "energy-core"
         ? inspectionVisualState
         : representativeVisualState;
@@ -6137,6 +6885,34 @@ export function App17GalaxyCanvas({
         p95BloomMs: percentileValue(bloomSamples, 0.95),
         gpuVendor: gpuInfo.vendor,
         gpuRenderer: gpuInfo.renderer,
+        detailedAssets: {
+          mode: detailedAssetMode,
+          paperStatus: paperAssetDiagnostics.status,
+          solarStatus: solarAssetDiagnostics.status,
+          paperLoadMs: paperAssetDiagnostics.loadMs,
+          solarLoadMs: solarAssetDiagnostics.loadMs,
+          paperOwnerId: paperAssetDiagnostics.ownerId,
+          solarOwnerId: solarAssetDiagnostics.ownerId,
+          paperRequestSequence: paperAssetDiagnostics.requestSequence,
+          solarRequestSequence: solarAssetDiagnostics.requestSequence,
+          paperDrawCalls: paperAssetDiagnostics.drawCalls,
+          paperBloomDrawCalls: paperAssetDiagnostics.bloomDrawCalls,
+          solarDrawCalls: solarAssetDiagnostics.drawCalls,
+          solarBloomDrawCalls: solarAssetDiagnostics.bloomDrawCalls,
+          geometryDelta: Math.max(
+            paperAssetDiagnostics.geometryDelta,
+            solarAssetDiagnostics.geometryDelta,
+          ),
+          textureDelta: Math.max(
+            paperAssetDiagnostics.textureDelta,
+            solarAssetDiagnostics.textureDelta,
+          ),
+          fallbackReason: [
+            paperAssetDiagnostics.fallbackReason,
+            solarAssetDiagnostics.fallbackReason,
+          ].filter(Boolean).join(" | "),
+          released: paperAssetDiagnostics.released && solarAssetDiagnostics.released,
+        },
       });
     }
 
@@ -6155,6 +6931,198 @@ export function App17GalaxyCanvas({
       renderRequested = true;
       if (includeLabels) labelDirty = true;
       scheduleFrame();
+    }
+
+    let birthLastScreenErrorAtMs = -Infinity;
+    let birthLastScreenError = Infinity;
+    const birthTargetProjectedPoint = new THREE.Vector3();
+    const birthP95ScreenError = () => {
+      if (!birthRegistry) return 0;
+      if (birthPlaybackClock.nowMs - birthLastScreenErrorAtMs < 100) return birthLastScreenError;
+      birthLastScreenErrorAtMs = birthPlaybackClock.nowMs;
+      root.updateMatrixWorld(true);
+      camera.updateMatrixWorld(true);
+      const errors: number[] = [];
+      for (const paper of readGalaxyBirthCanvasFrame(birthRegistry, { borrow: true }).papers) {
+        if (!paper.previewMember || paper.alpha <= 0.01) continue;
+        const target = paper.targetPosition ?? paper.position;
+        const currentProjected = birthProjectedPoint.set(paper.position.x, paper.position.y, paper.position.z)
+          .applyMatrix4(root.matrixWorld)
+          .project(camera);
+        const targetProjected = birthTargetProjectedPoint.set(target.x, target.y, target.z)
+          .applyMatrix4(root.matrixWorld)
+          .project(camera);
+        errors.push(Math.hypot(
+          (currentProjected.x - targetProjected.x) * width * 0.5,
+          (currentProjected.y - targetProjected.y) * height * 0.5,
+        ));
+      }
+      birthLastScreenError = errors.length ? percentileNumber(errors, 0.95) : 0;
+      return birthLastScreenError;
+    };
+
+    const completePendingBirthHandoff = (now: number) => {
+      if (!birthRegistry || !birthNarrative || !pendingBirthHandoff?.prepared || birthMotionPausedRef.current) return false;
+      const finalLayoutReady = !pendingBirthHandoff.state.layoutCheckpoint
+        || !pendingBirthHandoff.state.layoutCheckpoint.provisional;
+      if (!finalLayoutReady || !galaxyBirthNarrativeReadyForHandoff(birthNarrative)) return false;
+      if (birthFinalReadyAtMs <= 0) birthFinalReadyAtMs = now;
+      const settled = reduceMotion || birthP95ScreenError() <= 1.5;
+      const timedOut = now - birthFinalReadyAtMs >= GALAXY_BIRTH_FINAL_SETTLE_MAX_MS;
+      if (!settled && !timedOut) return false;
+      const pending = pendingBirthHandoff;
+      pendingBirthHandoff = null;
+      if (timedOut && !settled) {
+        settleGalaxyBirthCanvas(birthRegistry, "visual-convergence-timeout");
+      }
+      const applied = finalizeGalaxyBirthHandoff(
+        birthRegistry,
+        pending.state,
+        pending.prepared!,
+        now,
+      );
+      if (applied) {
+        birthNarrative = completeGalaxyBirthNarrative(birthNarrative, now);
+        applyBirthFrame();
+        birthObserverFit(false, false);
+      }
+      return applied;
+    };
+
+    if (birthRegistry) {
+      birthObserverControllerRef.current = {
+        applyPreview: (state) => {
+          if (!birthRegistry || !birthNarrative) return;
+          const ingested = ingestGalaxyBirthNarrativeState(
+            birthNarrative,
+            state,
+            birthPlaybackClock.nowMs,
+            { reduceMotion },
+          );
+          if (!ingested.accepted) return;
+          birthNarrative = ingested.state;
+          if (ingested.applyState && reconcileGalaxyBirthPreview(
+            birthRegistry,
+            ingested.applyState,
+            {
+              immediate: reduceMotion || birthNarrative.skipped,
+              nowMs: birthPlaybackClock.nowMs,
+              motionDurationMs: birthNarrative.activeAnchor?.durationMs,
+            },
+          )) {
+            applyBirthFrame();
+            const checkpointId = ingested.applyState.layoutCheckpoint?.id ?? 0;
+            if (checkpointId > birthLastAutoFitCheckpoint) {
+              birthLastAutoFitCheckpoint = checkpointId;
+              // Data updates never reset positions or the camera. Fit uses the
+              // moving display positions on the next visual frame.
+              if (birthCameraState.owner === "auto") birthCameraState = reduceGalaxyBirthCameraState(
+                birthCameraState, { type: "fit", runKey: birthCameraState.runKey },
+              );
+            }
+          }
+          invalidate(false);
+        },
+        applyHandoff: (state, nextPayload) => {
+          if (!birthRegistry || birthRegistry.motionFrozen) return;
+          if (birthRegistry.diagnostics.handoffSnapshotId === state.snapshotId
+            && ["transitioning", "complete"].includes(birthRegistry.diagnostics.handoffState)) return;
+          if (pendingBirthHandoff?.payload.snapshotId === nextPayload.snapshotId) return;
+          const pending = { state, payload: nextPayload, prepared: null as GalaxyBirthPreparedHandoff | null };
+          pendingBirthHandoff = pending;
+          birthFinalReadyAtMs = 0;
+          birthRegistry.diagnostics.handoffState = "loading";
+          void prepareGalaxyBirthHandoff(birthRegistry, state, nextPayload, {
+            budgetMs: 4,
+            isCurrent: () => !disposed && pendingBirthHandoff === pending && !birthRegistry?.motionFrozen,
+          }).then((prepared) => {
+            if (disposed || pendingBirthHandoff !== pending || !birthRegistry) return;
+            pending.prepared = prepared;
+            if (!prepared) pendingBirthHandoff = null;
+            publishBirthDiagnostics();
+            invalidate(false);
+          }).catch((error: unknown) => {
+            if (disposed || pendingBirthHandoff !== pending || !birthRegistry) return;
+            pendingBirthHandoff = null;
+            markGalaxyBirthHandoffFailure(birthRegistry, error instanceof Error ? error.message : String(error));
+            publishBirthDiagnostics();
+            invalidate(false);
+          });
+          invalidate(false);
+        },
+        markHandoffFailure: (message) => {
+          if (!birthRegistry) return;
+          markGalaxyBirthHandoffFailure(birthRegistry, message);
+          publishBirthDiagnostics();
+          invalidate(false);
+        },
+        fitCamera: () => {
+          birthCameraState = reduceGalaxyBirthCameraState(birthCameraState, {
+            type: "fit", runKey: birthCameraState.runKey,
+          });
+          invalidate(false);
+        },
+        skipNarrative: () => {
+          if (!birthRegistry || !birthNarrative) return;
+          const skipped = skipGalaxyBirthNarrative(birthNarrative, birthPlaybackClock.nowMs);
+          birthNarrative = skipped.state;
+          if (skipped.applyState) {
+            reconcileGalaxyBirthPreview(birthRegistry, skipped.applyState, {
+              immediate: true,
+              nowMs: birthPlaybackClock.nowMs,
+            });
+            applyBirthFrame();
+            birthCameraState = reduceGalaxyBirthCameraState(birthCameraState, {
+              type: "phase", runKey: birthCameraState.runKey, phase: birthNarrative.phase,
+            });
+          }
+          invalidate(false);
+        },
+        setExpanded: (expanded) => {
+          if (birthExpanded === expanded) return;
+          birthExpanded = expanded;
+          birthCameraState = reduceGalaxyBirthCameraState(birthCameraState, {
+            type: "viewport", runKey: birthCameraState.runKey, width, height, expanded,
+          });
+          // ResizeObserver supplies the actual new size; no extra RAF or stale
+          // entry pose competes with its single pending composition request.
+          invalidate(false);
+        },
+        setFramingMode: (mode) => {
+          birthObserverFramingModeRef.current = mode;
+          birthCameraState = reduceGalaxyBirthCameraState(birthCameraState, {
+            type: "mode", runKey: birthCameraState.runKey, mode,
+          });
+          invalidate(false);
+          publishBirthDiagnostics();
+        },
+        setReviewFocusHotspot: (hotspotId) => {
+          if (!organicHotspotReview() || !birthRegistry) return;
+          const validId = birthCatalogMacro?.hotspots.has(hotspotId) ? hotspotId : "";
+          birthReviewFocusHotspotIdRef.current = validId;
+          birthPrimaryHotspotId = validId;
+          birthDensity = createGalaxyBirthDensityState(birthRunIdentity);
+          birthScreenStyles.clear();
+          birthProjectedDiameters.clear();
+          birthCoreDiameterRange = [0, 0];
+          birthClarityFading = false;
+          birthClaritySelectionPending = false;
+          setGalaxyBirthPaperDensity(birthRegistry, new Map(), true);
+          birthCameraState = reduceGalaxyBirthCameraState(birthCameraState, {
+            type: "mode", runKey: birthCameraState.runKey, mode: validId ? "primary" : "global",
+          });
+          applyBirthFrame();
+          applyBirthCameraRequest(true);
+          invalidate(false);
+          publishBirthDiagnostics(false, true);
+        },
+      };
+      applyBirthCameraRequest(true);
+      const latestState = birthVisualStateRef.current;
+      const latestPayload = birthHandoffPayloadRef.current;
+      if (latestState && latestPayload) {
+        birthObserverControllerRef.current.applyHandoff(latestState, latestPayload);
+      }
     }
 
     function publishAgentTheoryRuntimeDiagnostics() {
@@ -6535,7 +7503,7 @@ export function App17GalaxyCanvas({
         camera.zoom = nextZoom;
         camera.updateProjectionMatrix();
       }
-      environmentStarLayer.setState(fullscreenBlend, smoothStepRange(0.55, 1, exploration.blend));
+      environmentStarLayer.setState(birthStaticGate ? 1 : fullscreenBlend, birthStaticGate ? 0 : smoothStepRange(0.55, 1, exploration.blend));
       environmentStarLayer.setAnimation(environmentTimeSeconds, reduceMotion ? 0 : fullscreenBlend);
       return transitionChanged || zoomChanged;
     }
@@ -6639,10 +7607,16 @@ export function App17GalaxyCanvas({
       renderer.setSize(width, height, false);
       paperLayer.setViewportHeight(height);
       hotspotLayer.setViewportHeight(height);
+      birthAmbientDustLayer?.setPixelRatio(currentPixelRatio);
       bloomBufferPixelRatio = bloomPipeline?.setSize(width, height, currentPixelRatio) ?? 0;
       camera.aspect = width / height;
-      updateTheoryCameraFraming(camera.aspect);
+      if (presentationMode !== "birth-observer") updateTheoryCameraFraming(camera.aspect);
       camera.updateProjectionMatrix();
+      if (presentationMode === "birth-observer") {
+        birthCameraState = reduceGalaxyBirthCameraState(birthCameraState, {
+          type: "viewport", runKey: birthCameraState.runKey, width, height, expanded: birthExpanded,
+        });
+      }
       const resizeNow = performance.now();
       viewportOffsetControllerRef.current?.(contextRailModeRef.current);
       applyViewportComposition(resizeNow, true);
@@ -6684,7 +7658,7 @@ export function App17GalaxyCanvas({
       if (timelinePausedAt <= 0) return;
       const resumedAt = performance.now();
       const pausedDuration = Math.max(0, resumedAt - timelinePausedAt);
-      if (orbit.transition) orbit.transition.startedAt += pausedDuration;
+      if (orbit.transition && presentationMode !== "birth-observer") orbit.transition.startedAt += pausedDuration;
       paperJourney.resume(resumedAt);
       if (fullscreenTransition) fullscreenTransition.startedAt += pausedDuration;
       timelinePausedAt = 0;
@@ -6693,6 +7667,9 @@ export function App17GalaxyCanvas({
     activeControllerRef.current = (nextActive) => {
       if (runtimeActive === nextActive) return;
       runtimeActive = nextActive;
+      advanceGalaxyBirthPlaybackClock(birthPlaybackClock, performance.now(), {
+        hidden: !nextActive || document.visibilityState === "hidden", paused: birthMotionPausedRef.current,
+      });
       if (!runtimeActive) {
         if (frameId) cancelAnimationFrame(frameId);
         frameId = 0;
@@ -7746,6 +8723,30 @@ export function App17GalaxyCanvas({
       );
     };
     const applyRuntimeCamera = () => {
+      // The explicit DEV review lock is the final camera writer for both A/B
+      // branches; fitting, resize and phase changes cannot silently move it.
+      const fixedReviewPose = import.meta.env.DEV && presentationMode === "birth-observer"
+        ? birthReviewFixedCameraPoseRef.current : null;
+      if (fixedReviewPose && fixedReviewPose.distance > 0
+        && [fixedReviewPose.distance, fixedReviewPose.azimuth, fixedReviewPose.elevation,
+          ...fixedReviewPose.center].every(Number.isFinite)) {
+        orbit.center.fromArray(fixedReviewPose.center);
+        orbit.distance = fixedReviewPose.distance;
+        orbit.targetDistance = fixedReviewPose.distance;
+        orbit.azimuth = fixedReviewPose.azimuth;
+        orbit.elevation = fixedReviewPose.elevation;
+        orbit.transition = null;
+        const fixedNear = Math.max(1e-7, fixedReviewPose.distance * 0.001);
+        const fixedFar = Math.max(10, fixedReviewPose.distance * 256);
+        if (camera.near !== fixedNear || camera.far !== fixedFar) {
+          camera.near = fixedNear;
+          camera.far = fixedFar;
+          camera.updateProjectionMatrix();
+        }
+        applyCameraOrbit(camera, orbit);
+        setPaperCameraWriter("orbit");
+        return;
+      }
       synchronizeAgentTheoryInteractionMode();
       if (paperJourneyFrame.cameraPose) {
         camera.position.copy(paperJourneyFrame.cameraPose.position);
@@ -8307,6 +9308,12 @@ export function App17GalaxyCanvas({
     const startPreparedEnter = (now: number) => {
       if (!systemResources || !activateSystemResources(systemResources)) return;
       finishPaperFocusReset();
+      solar05AssetController.activate(
+        systemResources.hotspotId,
+        systemResources.root,
+        systemResources.star,
+        now,
+      );
       ambientTimeSeconds = 0;
       farRotationAngle = 0;
       lastAmbientRenderTime = 0;
@@ -8905,6 +9912,7 @@ export function App17GalaxyCanvas({
       if (sceneData.kind === "app15" && systemResources) {
         systemResources.startRepresentativeExit();
       }
+      solar05AssetController.deactivate(now);
       const saved = exploration.savedOverviewPose ?? {
         center: cameraPreset.center.clone(),
         distance: cameraPreset.distance,
@@ -9057,7 +10065,7 @@ export function App17GalaxyCanvas({
       const targetLayerState = targetRank >= 0
         ? systemResources.representativeLayer?.getVisualState()
         : systemResources.cloudLayer.getVisualState();
-      paperPresentation.targetScreenSize = paperInspectionVisual.getVisualState().projectedDiameter
+      paperPresentation.targetScreenSize = getActivePaperInspectionVisualState().projectedDiameter
         || targetLayerState?.paperFocusTargetScreenSize
         || 0;
       const nextNear = frame.state !== "idle" ? 0.02 : 0.1;
@@ -9068,6 +10076,8 @@ export function App17GalaxyCanvas({
     };
 
     const finishPaperFocusReset = () => {
+      paper03AssetController.cancel();
+      activePaper03VisualState = null;
       paperJourney.reset();
       paperJourneyFrame = paperJourney.getFrame();
       applyPaperJourneySceneFrame(paperJourneyFrame);
@@ -9648,6 +10658,19 @@ export function App17GalaxyCanvas({
       setSystemViewMode("paper-focus");
       setPaperFocusState("entering", paperId);
       configurePaperInspectionVisual(paperId);
+      const detailedVisual = resolveSystemPaperVisual(paperId);
+      if (detailedVisual && systemResources) {
+        paper03AssetController.request({
+          paperId,
+          canonicalId: systemResources.canonicalPaperIdById.get(paperId) ?? paperId,
+          hotspotId: systemResources.hotspotId,
+          bodyColor: detailedVisual.color,
+          haloColor: detailedVisual.haloColor,
+          source: detailedVisual.source,
+          representative: detailedVisual.representative,
+          representativeRank: detailedVisual.representativeRank,
+        });
+      }
       transitionFrameTimes.length = 0;
       lastTransitionRenderTime = 0;
       beginTransitionLayoutDiagnostics();
@@ -9780,7 +10803,58 @@ export function App17GalaxyCanvas({
       pointer.y = -((event.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
     };
 
+    const pickResultPaper = () => {
+      if (!birthResultBrowser || !birthRegistry || organicReviewFocus().mode !== "hotspot") return "";
+      root.updateMatrixWorld(true);
+      camera.updateMatrixWorld(true);
+      const px = (pointer.x * 0.5 + 0.5) * width;
+      const py = (-pointer.y * 0.5 + 0.5) * height;
+      let closest = 9 * 9;
+      let selectedPaper = "";
+      for (const paper of readGalaxyBirthCanvasFrame(birthRegistry, { borrow: true }).papers) {
+        if (paper.alpha <= 0.05 || paper.hotspotId !== birthReviewFocusHotspotIdRef.current) continue;
+        hotspotPickProjectedPosition.set(paper.position.x, paper.position.y, paper.position.z)
+          .applyMatrix4(root.matrixWorld).project(camera);
+        if (Math.abs(hotspotPickProjectedPosition.z) > 1
+          || Math.abs(hotspotPickProjectedPosition.x) > 1 || Math.abs(hotspotPickProjectedPosition.y) > 1) continue;
+        const dx = (hotspotPickProjectedPosition.x + 1) * width * 0.5 - px;
+        const dy = (1 - hotspotPickProjectedPosition.y) * height * 0.5 - py;
+        const distance = dx * dx + dy * dy;
+        if (distance < closest) { closest = distance; selectedPaper = paper.paperId; }
+      }
+      return selectedPaper;
+    };
+
     const pickHotspot = () => {
+      if (organicHotspotReview() && birthRegistry) {
+        // Pick the displayed, presentation-mapped hotspot positions. The
+        // nonsemantic arms, clouds and background stars are never candidates.
+        root.updateMatrixWorld(true);
+        camera.updateMatrixWorld(true);
+        const pointerX = (pointer.x * 0.5 + 0.5) * width;
+        const pointerY = (-pointer.y * 0.5 + 0.5) * height;
+        let bestId = "";
+        let bestDistance = 14 * 14;
+        let bestDepth = Number.POSITIVE_INFINITY;
+        for (const hotspot of readGalaxyBirthCanvasFrame(birthRegistry, { borrow: true }).hotspots) {
+          if (hotspot.alpha <= 0.01) continue;
+          hotspotPickWorldPosition.set(hotspot.position.x, hotspot.position.y, hotspot.position.z)
+            .applyMatrix4(root.matrixWorld);
+          hotspotPickProjectedPosition.copy(hotspotPickWorldPosition).project(camera);
+          if (hotspotPickProjectedPosition.z < -1 || hotspotPickProjectedPosition.z > 1
+            || Math.abs(hotspotPickProjectedPosition.x) > 1 || Math.abs(hotspotPickProjectedPosition.y) > 1) continue;
+          const x = (hotspotPickProjectedPosition.x * 0.5 + 0.5) * width;
+          const y = (-hotspotPickProjectedPosition.y * 0.5 + 0.5) * height;
+          const distance = (x - pointerX) ** 2 + (y - pointerY) ** 2;
+          if (distance < bestDistance || (Math.abs(distance - bestDistance) < 0.01
+            && hotspotPickProjectedPosition.z < bestDepth)) {
+            bestId = hotspot.hotspotId;
+            bestDistance = distance;
+            bestDepth = hotspotPickProjectedPosition.z;
+          }
+        }
+        return bestId;
+      }
       if (
         sceneData.kind === "app15"
         && exploration.blend >= 0.7
@@ -10087,14 +11161,15 @@ export function App17GalaxyCanvas({
       orbit.lastX = event.clientX;
       orbit.lastY = event.clientY;
       const inspectionHit = exploration.state === "system" && pickPaperInspectionVisual();
-      pressedTargetKind = inspectionHit ? "inspection" : exploration.state === "system" ? "paper" : "hotspot";
+      const resultPaperId = pickResultPaper();
+      pressedTargetKind = resultPaperId ? "paper" : inspectionHit ? "inspection" : exploration.state === "system" ? "paper" : "hotspot";
       pressedTargetId = agentTheoryFreeOverview
         && agentTheoryFreeLookPointerMode === "pan"
         ? ""
         : inspectionHit
           ? paperJourney.getTargetId()
           : pressedTargetKind === "paper"
-            ? pickSystemPaper(true)
+            ? resultPaperId || pickSystemPaper(true)
             : pickHotspot();
       renderer.domElement.setPointerCapture(event.pointerId);
       renderer.domElement.style.cursor = pressedTargetId ? "pointer" : "grab";
@@ -10118,6 +11193,9 @@ export function App17GalaxyCanvas({
           const travel = Math.hypot(event.clientX - orbit.startX, event.clientY - orbit.startY);
           if (travel <= APP17_DRAG_THRESHOLD) return;
           orbit.dragging = true;
+          if (presentationMode === "birth-observer") birthCameraState = reduceGalaxyBirthCameraState(
+            birthCameraState, { type: "manual", runKey: birthCameraState.runKey },
+          );
           if (visualProfile === "agent-theory") {
             cancelAgentTheoryScreenLodRefresh();
             requestAgentTheoryScreenLodWorker(performance.now(), true);
@@ -10234,7 +11312,8 @@ export function App17GalaxyCanvas({
       pressedTargetId = "";
       if (renderer.domElement.hasPointerCapture(event.pointerId)) renderer.domElement.releasePointerCapture(event.pointerId);
       const releaseOnInspection = exploration.state === "system" && pickPaperInspectionVisual();
-      const releaseHoverId = releaseOnInspection ? "" : exploration.state === "system" ? pickSystemPaper(true) : pickHotspot();
+      const releaseHoverId = birthResultBrowser && targetKind === "paper" ? pickResultPaper()
+        : releaseOnInspection ? "" : exploration.state === "system" ? pickSystemPaper(true) : pickHotspot();
       if (exploration.state === "system") hoveredSystemPaperId = releaseHoverId;
       else hoverIdRef.current = releaseHoverId;
       renderer.domElement.style.cursor = releaseHoverId ? "pointer" : "grab";
@@ -10259,6 +11338,7 @@ export function App17GalaxyCanvas({
         return;
       }
       if (targetKind === "paper") {
+        if (birthResultBrowser && targetId !== releaseHoverId) return;
         onSelectPaperRef.current?.(targetId);
         return;
       }
@@ -10310,6 +11390,7 @@ export function App17GalaxyCanvas({
     };
 
     const handleDoubleClick = (event: MouseEvent) => {
+      if (birthResultBrowser) return;
       if (interactionModeRef.current !== "explore") return;
       if (
         visualProfile === "agent-theory"
@@ -10465,6 +11546,9 @@ export function App17GalaxyCanvas({
       if (paperJourney.isMoving()) return;
       const now = performance.now();
       lastInteractionTime = now;
+      if (presentationMode === "birth-observer") birthCameraState = reduceGalaxyBirthCameraState(
+        birthCameraState, { type: "manual", runKey: birthCameraState.runKey },
+      );
       if (
         visualProfile === "agent-theory"
         && exploration.state === "overview"
@@ -10776,7 +11860,7 @@ export function App17GalaxyCanvas({
         && !zoomingBefore
         && cameraPreset.autoRotate
         && now >= orbit.pauseUntil;
-      const frameInterval = orbit.dragging || transitioningBefore || zoomingBefore || fullscreenTransitioningBefore || inspectionTransitioningBefore
+      const frameInterval = birthRegistry || orbit.dragging || transitioningBefore || zoomingBefore || fullscreenTransitioningBefore || inspectionTransitioningBefore
         ? APP17_INTERACTION_FRAME_INTERVAL
         : autoRotateActive
           ? APP17_OVERVIEW_FRAME_INTERVAL
@@ -10828,7 +11912,182 @@ export function App17GalaxyCanvas({
       }
       let orbitChanged = false;
       let ambientChanged = false;
-      const ambientTimelineActive = !reduceMotion
+      let birthVisualChanged = false;
+      const birthTick = advanceGalaxyBirthPlaybackClock(birthPlaybackClock, now, {
+        paused: birthMotionPausedRef.current,
+        hidden: !runtimeActive,
+      });
+      if (birthRegistry) {
+        if (birthStaticGate && (birthClarityApplied !== birthClarityEnabled() || birthAppliedProfile !== birthCrispProfile())) {
+          // A/B switches only screen styling, never the run, camera or identity registry.
+          birthClarityApplied = birthClarityEnabled();
+          birthAppliedProfile = birthCrispProfile();
+          birthDensity = createGalaxyBirthDensityState(birthRunIdentity);
+          birthScreenStyles.clear();
+          birthProjectedDiameters.clear();
+          birthCoreDiameterRange = [0, 0];
+          birthClarityFading = false;
+          birthClaritySelectionPending = false;
+          birthVisualChanged = true;
+        }
+        const nextPresentation = birthPresentationAdapterRef.current;
+        if (birthArtSample && nextPresentation && nextPresentation !== birthRegistry.presentationAdapter
+          && (birthStaticGate || (!birthMotionPausedRef.current && (birthTick.deltaMs > 0 || reduceMotion)))) {
+          setGalaxyBirthPresentationAdapter(birthRegistry, nextPresentation, birthTick.nowMs, reduceMotion || birthStaticGate);
+          syncBirthReviewCatalog();
+          if (birthStaticGate) {
+            birthDensity = createGalaxyBirthDensityState(birthRunIdentity);
+            birthScreenStyles.clear();
+            birthProjectedDiameters.clear();
+            birthActualGlobal = null;
+            birthClarityFading = false;
+            birthClaritySelectionPending = false;
+          }
+          birthVisualChanged = true;
+          birthPresentationFitAtMs = birthTick.nowMs + (reduceMotion || birthStaticGate ? 0 : 1_200);
+          if (birthCameraState.owner === "auto") {
+            orbit.transition = null;
+            orbit.targetDistance = orbit.distance;
+          }
+        }
+        if (birthNarrative) {
+          const narrativeAdvance = advanceGalaxyBirthNarrative(
+            birthNarrative,
+            birthTick.nowMs,
+            birthTick.deltaMs === 0,
+          );
+          birthNarrative = narrativeAdvance.state;
+          if (narrativeAdvance.applyState) {
+            reconcileGalaxyBirthPreview(birthRegistry, narrativeAdvance.applyState, {
+              nowMs: birthTick.nowMs,
+              motionDurationMs: birthNarrative.activeAnchor?.durationMs,
+            });
+            const checkpointId = narrativeAdvance.applyState.layoutCheckpoint?.id ?? 0;
+            if (checkpointId > birthLastAutoFitCheckpoint) {
+              birthLastAutoFitCheckpoint = checkpointId;
+              if (birthCameraState.owner === "auto") birthCameraState = reduceGalaxyBirthCameraState(
+                birthCameraState, { type: "fit", runKey: birthCameraState.runKey },
+              );
+            }
+            birthVisualChanged = true;
+          }
+          if (birthNarrative.activeAnchor || birthNarrative.queuedAnchors.length > 0) {
+            ambientChanged = true;
+          }
+          if (
+            birthCameraState.owner === "auto"
+            && !birthStaticGate
+            && !birthMotionPausedRef.current
+            && birthNarrative.phase === "attracting"
+            && !orbit.transition
+            && birthTick.nowMs - birthLastNarrativeCameraUpdateAtMs >= 900
+          ) {
+            birthLastNarrativeCameraUpdateAtMs = birthTick.nowMs;
+            birthCameraState = reduceGalaxyBirthCameraState(birthCameraState, {
+              type: "fit", runKey: birthCameraState.runKey,
+            });
+          }
+          birthCameraState = reduceGalaxyBirthCameraState(birthCameraState, {
+            type: "phase", runKey: birthCameraState.runKey,
+            phase: birthArtSample && birthNarrative.phase === "attracting" && birthNarrative.playbackProgress > 0.55
+              ? "stabilizing" : birthNarrative.phase,
+          });
+        }
+        const particleUpdateStartedAt = performance.now();
+        birthVisualChanged = advanceGalaxyBirthCanvas(
+          birthRegistry,
+          birthTick.deltaSeconds,
+          birthTick.nowMs,
+          birthTick.deltaMs === 0,
+        ) || birthVisualChanged;
+        // DEV review: fit once after adapter interpolation, using its new current scale.
+        if (birthPresentationFitAtMs !== null && (birthStaticGate || !birthMotionPausedRef.current)
+          && birthTick.nowMs >= birthPresentationFitAtMs) {
+          birthPresentationFitAtMs = null;
+          if (birthCameraState.owner === "auto" && !birthReviewFixedCameraPoseRef.current) {
+            birthCameraState = reduceGalaxyBirthCameraState(birthCameraState,
+              { type: "fit", runKey: birthCameraState.runKey });
+          }
+        }
+        if (!birthClarityEnabled() && (birthTick.deltaMs > 0 || reduceMotion)) {
+          const points: GalaxyBirthDensityPoint[] = [];
+          if (birthTick.nowMs - birthDensity.lastSelectionMs >= 100) {
+            root.updateMatrixWorld();
+            for (const paper of readGalaxyBirthCanvasFrame(birthRegistry, { borrow: true }).papers) {
+              birthProjectedPoint.set(paper.position.x, paper.position.y, paper.position.z)
+                .applyMatrix4(root.matrixWorld).project(camera);
+              points.push({
+                paperId: paper.paperId,
+                x: (birthProjectedPoint.x + 1) * width * 0.5,
+                y: (1 - birthProjectedPoint.y) * height * 0.5,
+                inViewport: Math.abs(birthProjectedPoint.x) <= 1.03 && Math.abs(birthProjectedPoint.y) <= 1.03
+                  && Math.abs(birthProjectedPoint.z) <= 1,
+                representative: paper.representative, previewMember: paper.previewMember,
+              });
+            }
+          }
+          const density = advanceGalaxyBirthDensity(birthDensity, points, birthTick.nowMs, {
+            allowFormal: birthCameraState.mode === "primary" || orbit.distance < cameraPreset.fitDistance * 0.75,
+            limitRepresentatives: birthArtSample,
+            cellPx: birthArtSample ? 3.0 : undefined,
+          });
+          const densityChanged = setGalaxyBirthPaperDensity(birthRegistry, density);
+          const trailTarget = !reduceMotion && !birthRegistry.motionFrozen && birthNarrative?.phase === "attracting" ? 1 : 0;
+          const trailStep = birthTick.deltaMs / 400;
+          birthTrailOpacity = reduceMotion ? 0 : trailTarget > birthTrailOpacity
+            ? Math.min(trailTarget, birthTrailOpacity + trailStep) : Math.max(trailTarget, birthTrailOpacity - trailStep);
+          paperLayer.setBirthTrailOpacity(birthTrailOpacity);
+          birthVisualChanged = Boolean(densityChanged) || birthVisualChanged;
+        }
+        birthParticleUpdateMs = performance.now() - particleUpdateStartedAt;
+        birthP95ScreenSpeed = birthRegistry.diagnostics.positionP95WorldSpeed
+          * Math.max(1, height)
+          / Math.max(0.1, 2 * Math.tan(THREE.MathUtils.degToRad(camera.getEffectiveFOV()) * 0.5) * orbit.distance);
+        if (birthVisualChanged) {
+          applyBirthFrame();
+          ambientChanged = true;
+        }
+        if (birthAmbientDustLayer) {
+          const terminalUncommitted = birthRegistry.motionFrozen;
+          const narrativeSettled = birthNarrative?.phase === "stabilizing"
+            || birthNarrative?.phase === "complete";
+          if (birthMacroReview()) birthAmbientDustLayer.setStaticOpacity(0.10);
+          else birthAmbientDustLayer.advance(
+              reduceMotion || birthStaticGate ? 0 : birthTick.deltaSeconds,
+              birthTick.deltaMs === 0,
+              birthStaticGate ? 0.10 : terminalUncommitted ? 0.18 : narrativeSettled ? 0.22 : 1,
+            );
+          birthAmbientDustLayer.object.visible = organicHotspotReview() ? false
+            : !birthMacroReview() || birthReviewArtDirectionRef.current?.softLayers?.dust !== false;
+          if (!birthMotionPausedRef.current && !birthStaticGate) ambientChanged = true;
+        }
+        if (birthNebulaLayer && !birthStaticGate && (birthTick.deltaMs > 0 || renderRequested || reduceMotion)) {
+          const nebulaSettling = birthNarrative?.phase === "stabilizing" || birthNarrative?.phase === "complete";
+          const nebulaAttractionFade = birthNarrative?.phase === "attracting"
+            ? THREE.MathUtils.smoothstep(birthNarrative.playbackProgress, 0.35, 0.7) : 0;
+          birthNebulaLayer.update({
+            timeSeconds: birthStaticGate ? 0 : birthTick.nowMs / 1000, camera,
+            condensation: birthStaticGate ? 1 : Math.min(1, Math.max(0, (birthTick.nowMs - 4_000) / 12_000)),
+            intensity: birthStaticGate ? 0.12 : birthRegistry.motionFrozen ? 0.18
+              : nebulaSettling ? 0.025 : THREE.MathUtils.lerp(1, 0.025, nebulaAttractionFade),
+            reducedMotion: reduceMotion || birthStaticGate,
+          });
+        }
+        birthAppliedDistance = orbit.distance;
+        if (completePendingBirthHandoff(birthTick.nowMs)) {
+          birthVisualChanged = true;
+          ambientChanged = true;
+        }
+        if (pendingBirthHandoff) ambientChanged = true;
+        if (birthTick.deltaMs > 0 || reduceMotion || birthStaticGate) applyBirthCameraRequest();
+      }
+      // The observer's protostars share the exact same paused/clamped clock as
+      // its papers, dust and camera; the legacy ambient wall clock is unrelated.
+      if (birthRegistry) {
+        ambientTimeSeconds = birthStaticGate ? 0 : birthTick.nowMs / 1_000;
+        if (birthTick.deltaMs > 0 || renderRequested) applyAmbientVisuals();
+      }
+      const ambientTimelineActive = !birthRegistry && !reduceMotion
         && (
           (exploration.state !== "overview" && exploration.state !== "preparing")
           || overviewAmbientActiveBefore
@@ -11077,7 +12336,7 @@ export function App17GalaxyCanvas({
           const eased = smootherStep(progress);
           applyExplorationBlend(THREE.MathUtils.lerp(exploration.fromBlend, exploration.toBlend, eased));
         }
-        const completed = advanceOrbitTransition(orbit, now);
+        const completed = advanceOrbitTransition(orbit, birthRegistry ? birthTick.nowMs : now);
         if (sceneData.kind === "app15" && activeTransition.kind === "enter-system") {
           const cameraPosition = orbitPoseCameraPosition({
             center: orbit.center,
@@ -11178,7 +12437,7 @@ export function App17GalaxyCanvas({
             if (selectedIdRef.current === queued) beginEnterSystem(now);
           }
         }
-      } else if (advanceOrbitZoom(orbit, elapsedMs)) {
+      } else if (advanceOrbitZoom(orbit, birthRegistry ? birthTick.deltaMs : elapsedMs)) {
         orbitChanged = true;
       }
       if (autoRotateActive) {
@@ -11207,6 +12466,8 @@ export function App17GalaxyCanvas({
         ambientChanged = true;
       }
       const webglRenderNeeded = renderRequested
+        || birthClarityFading
+        || birthClaritySelectionPending
         || orbitChanged
         || ambientChanged
         || agentTheoryCameraTransitioningBefore
@@ -11217,6 +12478,151 @@ export function App17GalaxyCanvas({
 
       if (webglRenderNeeded) {
         applyRuntimeCamera();
+        if (birthStaticGate) {
+          environmentStarLayer.setReviewCoreGain(birthClarityApplied ? GALAXY_BIRTH_BACKGROUND_CORE_GAIN : 1);
+          environmentStarLayer.setReviewCrispCore(birthMacroReview() && birthAppliedProfile === "macro-crisp");
+          environmentStarLayer.object.visible = birthReviewArtDirectionRef.current?.softLayers?.background !== false;
+          syncBirthReviewCatalog();
+          // Static reviews may submit only one frame. Apply visibility before
+          // its projection/diagnostic snapshot instead of publishing the prior frame.
+          birthOrganicMacroLayer?.setVisible(birthReviewArtDirectionRef.current?.softLayers?.macro !== false);
+          birthOpticalLayer?.setVisible(organicHotspotReview() && !organicV3Review() ? false
+            : !birthMacroReview() || birthReviewArtDirectionRef.current?.softLayers?.optical !== false);
+        }
+        if (birthRegistry && birthClarityEnabled() && (birthStaticGate || !birthMotionPausedRef.current || !birthDensity.initialized)) {
+          // Measure with the final camera used to draw this frame, including resize/zoom.
+          // The selector stays at 10Hz; moving frames refresh only projected conflicts.
+          const due = birthTick.nowMs - birthDensity.lastSelectionMs >= 100;
+          if (!due && (orbitChanged || projectionChanged || viewportCompositionChanged || renderRequested)) {
+            birthClaritySelectionPending = true;
+          }
+          const points: GalaxyBirthDensityPoint[] = [];
+          let styleChanged = false;
+          if (due || orbitChanged || projectionChanged || viewportCompositionChanged || renderRequested) {
+            camera.updateMatrixWorld(true);
+            root.updateMatrixWorld(true);
+            const frame = readGalaxyBirthCanvasFrame(birthRegistry, { borrow: true });
+            const reviewFocus = organicReviewFocus();
+            const groups = new Map<string, { x: number; y: number }[]>();
+            const papersById = new Map(frame.papers.map((paper) => [paper.paperId, paper]));
+            for (const paper of frame.papers) {
+              if (organicHotspotReview() && !galaxyBirthOrganicPaperEligible(paper.hotspotId, reviewFocus)) continue;
+              birthProjectedPoint.set(paper.position.x, paper.position.y, paper.position.z)
+                .applyMatrix4(root.matrixWorld).project(camera);
+              const x = (birthProjectedPoint.x + 1) * width * 0.5;
+              const y = (1 - birthProjectedPoint.y) * height * 0.5;
+              const depthVisible = Math.abs(birthProjectedPoint.z) <= 1;
+              points.push({ paperId: paper.paperId, x, y,
+                inViewport: depthVisible && Math.abs(birthProjectedPoint.x) <= 1.03 && Math.abs(birthProjectedPoint.y) <= 1.03,
+                representative: paper.representative, previewMember: paper.previewMember,
+                coreRadiusCss: birthScreenStyles.get(paper.paperId)?.coreRadiusCss,
+              });
+              // Do not measure just LOD winners or viewport-clipped points: that feeds
+              // selection back into size, and makes a partly clipped galaxy shrink.
+              if (due && depthVisible && paper.hotspotId) {
+                let group = groups.get(paper.hotspotId);
+                if (!group) { group = []; groups.set(paper.hotspotId, group); }
+                group.push({ x, y });
+              }
+            }
+            if (due) {
+              const diameters = new Map<string, number>();
+              for (const hotspot of frame.hotspots) {
+                birthProjectedPoint.set(hotspot.position.x, hotspot.position.y, hotspot.position.z)
+                  .applyMatrix4(root.matrixWorld).project(camera);
+                diameters.set(hotspot.hotspotId, projectedGalaxyP90Diameter(groups.get(hotspot.hotspotId) ?? [], {
+                  x: (birthProjectedPoint.x + 1) * width * 0.5, y: (1 - birthProjectedPoint.y) * height * 0.5,
+                }));
+              }
+              birthProjectedDiameters = diameters;
+              let minDiameter = Infinity; let maxDiameter = 0;
+              for (const point of points) {
+                const paper = papersById.get(point.paperId)!;
+                const style = resolveGalaxyBirthScreenPresentation({ paperId: paper.paperId,
+                  galaxyDiameterCss: diameters.get(paper.hotspotId ?? "") ?? 0,
+                  dpr: renderer.getPixelRatio(), secondary: birthCameraState.mode === "primary"
+                    && Boolean(birthPrimaryHotspotId) && paper.hotspotId !== birthPrimaryHotspotId,
+                  profile: birthAppliedProfile,
+                });
+                birthScreenStyles.set(paper.paperId, style);
+                point.coreRadiusCss = style.coreRadiusCss;
+                minDiameter = Math.min(minDiameter, style.coreDiameterCss);
+                maxDiameter = Math.max(maxDiameter, style.coreDiameterCss);
+              }
+              birthCoreDiameterRange = [Number.isFinite(minDiameter) ? minDiameter : 0, maxDiameter];
+              styleChanged = true;
+            }
+          }
+          const density = advanceGalaxyBirthDensity(birthDensity, points, birthTick.nowMs, {
+            clarityPriority: true, cellPx: 3, limitRepresentatives: true,
+            profile: birthAppliedProfile,
+            immediate: reduceMotion && points.length > 0,
+            allowFormal: organicHotspotReview() || birthCameraState.mode === "primary"
+              || orbit.distance < cameraPreset.fitDistance * 0.75,
+          });
+          if (due) birthClaritySelectionPending = false;
+          const changed = setGalaxyBirthPaperDensity(birthRegistry, density, true);
+          birthClarityFading = false;
+          for (const member of birthDensity.members.values()) {
+            if (Math.abs(member.alpha - member.target) > 1e-6) { birthClarityFading = true; break; }
+          }
+          if (changed || styleChanged) applyBirthFrame();
+          // Demand-rendered static frames may stop here: publish the selection
+          // that was actually uploaded, not the pre-selection zero/stale counters.
+          if (styleChanged || (changed && !birthClarityFading)) publishBirthDiagnostics(false, !birthClarityFading);
+        }
+        if (birthRegistry && now - birthLastProjectionMeasureAt >= 500) {
+          birthLastProjectionMeasureAt = now;
+          birthProjectionMeasuredAtPlaybackMs = birthPlaybackClock.nowMs;
+          camera.updateMatrixWorld(true);
+          root.updateMatrixWorld(true);
+          const frame = readGalaxyBirthCanvasFrame(birthRegistry, { borrow: true });
+          const primary = frame.hotspots.find((item) => item.hotspotId === birthPrimaryHotspotId);
+          const buffer = paperLayer.getPositions();
+          const samples = frame.papers.filter((paper) => paper.hotspotId === birthPrimaryHotspotId)
+            .map((paper) => ({ x: buffer[paper.particleIndex * 3], y: buffer[paper.particleIndex * 3 + 1],
+              z: buffer[paper.particleIndex * 3 + 2], alpha: paper.alpha }));
+          if (primary) {
+            const options = { positions: samples, center: primary.position, worldMatrix: root.matrixWorld.elements,
+              cameraProjectionMatrix: camera.projectionMatrix.elements, cameraWorldInverse: camera.matrixWorldInverse.elements,
+              width, height };
+            birthActualPrimary = measureGalaxyBirthCameraProjection(options);
+            birthActualVisiblePrimary = measureGalaxyBirthCameraProjection({ ...options,
+              positions: samples.filter((sample) => sample.alpha > 0.01) });
+          }
+          if (birthCatalogMacro && birthCameraState.mode === "global") {
+            birthActualGlobal = measureGalaxyBirthCameraProjection({
+              positions: ("kind" in birthCatalogMacro
+                ? organicMacroFramingPositions(birthCatalogMacro)
+                : galaxyBirthMacroFramingPositions(birthCatalogMacro))
+                .map((p) => ({ x: p.x * 0.0047, y: p.y * 0.0047, z: p.z * 0.0047 })),
+              center: { x: 0, y: 0, z: 0 }, worldMatrix: root.matrixWorld.elements,
+              cameraProjectionMatrix: camera.projectionMatrix.elements, cameraWorldInverse: camera.matrixWorldInverse.elements, width, height,
+            });
+          }
+          if (organicHotspotReview() && birthCatalogMacro && "kind" in birthCatalogMacro) {
+            const counts = [...birthCatalogMacro.sourceHotspots.values()].map((item) => item.paperCount);
+            const minimum = counts.length ? Math.min(...counts) : 0;
+            const maximum = counts.length ? Math.max(...counts) : 0;
+            birthHotspotVisibility = measureGalaxyBirthOrganicHotspotVisibility(frame.hotspots.map((hotspot) => {
+              hotspotPickWorldPosition.set(hotspot.position.x, hotspot.position.y, hotspot.position.z)
+                .applyMatrix4(root.matrixWorld);
+              hotspotPickProjectedPosition.copy(hotspotPickWorldPosition).project(camera);
+              return { x: (hotspotPickProjectedPosition.x + 1) * width * 0.5,
+                y: (1 - hotspotPickProjectedPosition.y) * height * 0.5,
+                diameterCss: galaxyBirthOrganicHotspotStyle(
+                  birthCatalogMacro!.sourceHotspots.get(hotspot.hotspotId)?.paperCount ?? 0, minimum, maximum,
+                ).carrierDiameterCss,
+                inFrustum: Math.abs(hotspotPickProjectedPosition.x) <= 1
+                  && Math.abs(hotspotPickProjectedPosition.y) <= 1
+                  && Math.abs(hotspotPickProjectedPosition.z) <= 1 };
+            }));
+          } else birthHotspotVisibility = null;
+          birthAppliedDistance = orbit.distance;
+          // Static reviews can render once and then sleep indefinitely. Do
+          // not throttle away the only post-fit camera measurement.
+          publishBirthDiagnostics(false, birthStaticGate);
+        }
         updateAgentTheoryCruiseMotionProbe(now);
         updateAgentTheoryCruiseLiveness(now);
         if (updateAgentTheoryScreenLod(now)) {
@@ -11272,7 +12678,29 @@ export function App17GalaxyCanvas({
         } else {
           lastPaperHandoffAlphaSum = 1;
         }
-        environmentStarLayer.setCenter(camera.position);
+        // Gate A stars stay world-anchored, not pasted onto the camera.
+        if (!birthStaticGate) environmentStarLayer.setCenter(camera.position);
+        // Sort the static local filaments with this frame's final camera pose.
+        if (birthStaticGate && birthNebulaLayer) birthNebulaLayer.update({
+          timeSeconds: 0, camera, condensation: 1, intensity: 0.12, reducedMotion: true,
+        });
+        if (birthMacroReview() && birthNebulaLayer) birthNebulaLayer.object.visible = birthReviewArtDirectionRef.current?.softLayers?.clouds !== false;
+        // A macro ribbon spans a vast area in close-up; keep it contextual,
+        // never a translucent foreground veil over the selected galaxy.
+        birthMacroArmLayer?.setIntensity(birthCameraState.mode === "primary" ? 0.12 : 1);
+        birthOrganicMacroLayer?.setIntensity(birthCameraState.mode === "primary" ? 0.12 : 1);
+        birthOrganicMacroLayer?.setVisible(birthReviewArtDirectionRef.current?.softLayers?.macro !== false);
+        birthOrganicMacroLayer?.setPixelRatio(renderer.getPixelRatio());
+        if (birthOpticalLayer) birthOpticalLayer.setVisible(organicHotspotReview() && !organicV3Review() ? false
+          : !birthMacroReview() || birthReviewArtDirectionRef.current?.softLayers?.optical !== false);
+        if (birthOpticalLayer) birthOpticalLayer.update({ camera,
+          intensity: birthRegistry?.presentationAdapter?.mode === "artistic-morphology" || birthRegistry?.presentationAdapter?.mode === "artistic-galaxy" ? 1 : 0,
+          primaryHotspotId: birthCameraState.mode === "primary" ? birthPrimaryHotspotId : undefined,
+          projectedDiameterCssByHotspotId: birthMacroReview() ? birthProjectedDiameters : undefined,
+          organicReviewFocusHotspotId: organicV3Review()
+            ? organicReviewFocus().mode === "hotspot" ? birthReviewFocusHotspotIdRef.current : null : undefined,
+          viewportWidthCss: width, viewportHeightCss: height,
+        });
         overviewRoot.updateMatrixWorld();
         root.updateMatrixWorld();
         systemResources?.root.updateMatrixWorld();
@@ -11423,7 +12851,7 @@ export function App17GalaxyCanvas({
             lastPaperAnchorDeltaPx = 0;
             lastPaperProjectionX = Number.NaN;
           }
-          paperInspectionVisual.setVisual({
+          const paperInspectionFrame = {
             worldPosition: inspectionWorldPosition,
             camera,
             viewportWidth: width,
@@ -11438,8 +12866,23 @@ export function App17GalaxyCanvas({
             wideLayout: window.innerWidth >= 1280,
             timeSeconds: paperInspectionTimeSeconds,
             motionStrength: reduceMotion ? 0 : 1,
+            targetId: paperJourneyFrame.targetId,
+            journeyState: paperJourneyFrame.state,
+          };
+          const paper03Frame = paper03AssetController.setVisual(
+            now,
+            paperInspectionFrame,
+          );
+          paperInspectionVisual.setVisual({
+            ...paperInspectionFrame,
+            inspectionBlend: paperInspectionFrame.inspectionBlend * paper03Frame.nativeOpacity,
           });
-          const inspectionVisualState = paperInspectionVisual.getVisualState();
+          activePaper03VisualState = paper03Frame.visualState?.ownerOpacity
+            && paper03Frame.visualState.ownerOpacity > 0.001
+            ? paper03Frame.visualState
+            : null;
+          const inspectionVisualState = getActivePaperInspectionVisualState();
+          paperPresentation.visualType = inspectionVisualState.visualType;
           if (paperJourneyFrame.state !== "idle") {
             const ownerOpacity = paperJourneyFrame.visualOwnerOpacity;
             const representativeInspection = inspectionVisualState.visualType === "energy-core";
@@ -11471,10 +12914,20 @@ export function App17GalaxyCanvas({
           const starProjectionChanged = systemResources.star.updateProjection(camera, width, height);
           const starVisualState = systemResources.star.getVisualState();
           systemResources.star.setFocusAttenuation(1);
+          const solarProjectionChanged = solar05AssetController.update(
+            now,
+            width,
+            height,
+            currentPixelRatio,
+            systemResources.opacity,
+            1,
+            systemResources.activeTimeSeconds,
+            reduceMotion ? 0 : 1,
+          );
           systemResources.orbitLayer?.setCloseupAttenuation(
             1 - smoothStepRange(0.65, 0.9, starVisualState.viewportRatio) * 0.2,
           );
-          if (starProjectionChanged) labelDirty = true;
+          if (starProjectionChanged || solarProjectionChanged) labelDirty = true;
           systemCenterViewPosition
             .setFromMatrixPosition(systemResources.root.matrixWorld)
             .applyMatrix4(camera.matrixWorldInverse);
@@ -11539,7 +12992,9 @@ export function App17GalaxyCanvas({
         renderer.info.reset();
         camera.layers.set(0);
         renderer.setRenderTarget(null);
+        const birthSubmitStartedAt = birthRegistry ? performance.now() : 0;
         renderer.render(scene, camera);
+        if (birthRegistry) birthRenderSubmissionMs = performance.now() - birthSubmitStartedAt;
         if (visualProfile === "agent-theory") {
           const frameWebglErrors = drainWebglErrors(renderer.getContext());
           if (frameWebglErrors > 0) {
@@ -11618,9 +13073,10 @@ export function App17GalaxyCanvas({
             onBloomAvailabilityChangeRef.current?.(false, bloomUnavailableReason);
           }
         }
+        solar05AssetController.renderBloomOverlay();
         if (paperFocusWorldPosition && paperJourneyFrame.state !== "idle") {
           const projectedPaper = paperFocusWorldPosition.clone().project(camera);
-          const traceInspectionVisualState = paperInspectionVisual.getVisualState();
+          const traceInspectionVisualState = getActivePaperInspectionVisualState();
           const inspectionProjectedDiameter = traceInspectionVisualState.projectedDiameter;
           const actualBodyDiameterPx = traceInspectionVisualState.visualType === "energy-core"
             ? traceInspectionVisualState.energyBodyCoreDiameter
@@ -11688,7 +13144,7 @@ export function App17GalaxyCanvas({
           lastMeasuredRenderTime = now;
         }
         lastRenderTime = now;
-        if (overviewAmbientActiveBefore) trackOverviewAmbientCadence(now);
+        if (overviewAmbientActiveBefore && !birthRegistry) trackOverviewAmbientCadence(now);
         else overviewAmbientLastFrameTime = 0;
         if (autoRotateActive || orbit.dragging || orbitChanged) labelDirty = true;
       }
@@ -11768,6 +13224,9 @@ export function App17GalaxyCanvas({
         || orbitZoomActive(orbit)
         || fullscreenTransition
         || paperLayer.isAgentLodTransitioning()
+        || birthVisualChanged
+        || (!birthMotionPausedRef.current && (birthClarityFading || birthClaritySelectionPending))
+        || (birthRegistry?.diagnostics.handoffState === "transitioning")
         || agentTheoryCameraMode === "return-preparing"
         || agentTheoryCameraMode === "returning-anchor"
         || agentTheoryCameraMode === "return-commit"
@@ -11778,6 +13237,9 @@ export function App17GalaxyCanvas({
     }
 
     const handleVisibilityChange = () => {
+      advanceGalaxyBirthPlaybackClock(birthPlaybackClock, performance.now(), {
+        hidden: document.visibilityState === "hidden", paused: birthMotionPausedRef.current,
+      });
       if (document.visibilityState === "hidden") {
         if (frameId) cancelAnimationFrame(frameId);
         frameId = 0;
@@ -11870,6 +13332,33 @@ export function App17GalaxyCanvas({
       window.removeEventListener("keydown", handleKeyDown);
       paperLayer.dispose();
       hotspotLayer.dispose();
+      if (birthLineageLayer) {
+        root.remove(birthLineageLayer.object);
+        birthLineageLayer.dispose();
+      }
+      if (birthAmbientDustLayer) {
+        root.remove(birthAmbientDustLayer.object);
+        birthAmbientDustLayer.dispose();
+      }
+      if (birthNebulaLayer) {
+        renderer.debug.onShaderError = previousShaderError;
+        root.remove(birthNebulaLayer.object);
+        birthNebulaLayer.dispose();
+      }
+      if (birthOpticalLayer) {
+        root.remove(birthOpticalLayer.object);
+        birthOpticalLayer.dispose();
+      }
+      if (birthMacroArmLayer) {
+        root.remove(birthMacroArmLayer.object);
+        birthMacroArmLayer.dispose();
+      }
+      if (birthOrganicMacroLayer) {
+        root.remove(birthOrganicMacroLayer.object);
+        birthOrganicMacroLayer.dispose();
+      }
+      if (birthRegistry) publishBirthDiagnostics(true);
+      birthObserverControllerRef.current = null;
       agentTheoryFocusVisualControllerRef.current = null;
       if (agentTheoryHotspotSphereLayer) {
         scene.remove(agentTheoryHotspotSphereLayer.object);
@@ -11896,6 +13385,9 @@ export function App17GalaxyCanvas({
       }
       focusSprite.material.dispose();
       (focusSprite.material.map as THREE.Texture | null)?.dispose();
+      solar05AssetController.dispose();
+      scene.remove(paper03AssetController.object);
+      paper03AssetController.dispose();
       scene.remove(paperInspectionVisual.object);
       paperInspectionVisual.dispose();
       const disposedSystems = new Set<GalaxySystemResources>();
@@ -11913,9 +13405,15 @@ export function App17GalaxyCanvas({
     agentTheoryDepthProfile,
     agentTheoryPerimeterProfile,
     agentTheoryQuality,
-    farBackgroundPayload,
+    detailedAssetMode,
+    sceneFarBackgroundDependency,
     initialAgentTheoryCruiseCheckpoint,
-    payload.snapshotId,
+    sceneSnapshotDependency,
+    presentationMode,
+    birthRunIdentity,
+    birthArtSample,
+    birthStaticGate,
+    birthResultBrowser,
     reviewCameraPreset,
     sceneData,
     visualProfile,
@@ -14336,7 +15834,7 @@ type PaperInspectionVisualFrame = {
   motionStrength: number;
 };
 
-function createPaperInspectionVisual(visualProfile: GalaxyVisualProfile) {
+export function createPaperInspectionVisual(visualProfile: GalaxyVisualProfile) {
   const object = new THREE.Group();
   object.visible = false;
   const dataSphere = createPaperInspectionDataSphere();
@@ -16108,7 +17606,7 @@ function createPaperInspectionDataSphere() {
   };
 }
 
-function createSystemStar(hotspot: App17GalaxyHotspotPoint) {
+export function createSystemStar(hotspot: App17GalaxyHotspotPoint) {
   const object = new THREE.Group();
   const color = new THREE.Color(app17HotspotFamilyColor(hotspot));
   let projectedDiameter = 0;
@@ -16851,7 +18349,7 @@ function createSystemImpostorMaterial(color: THREE.Color, profile: GalaxyCoronaP
   });
 }
 
-function createEnvironmentStarLayer(pixelRatio: number) {
+function createEnvironmentStarLayer(pixelRatio: number, deepSpaceReview = false) {
   const positions = new Float32Array(APP17_ENVIRONMENT_STAR_COUNT * 3);
   const colors = new Float32Array(APP17_ENVIRONMENT_STAR_COUNT * 3);
   const sizes = new Float32Array(APP17_ENVIRONMENT_STAR_COUNT);
@@ -16930,6 +18428,17 @@ function createEnvironmentStarLayer(pixelRatio: number) {
       twinkleAmplitudes[index] = 0.04 + rng() * 0.04;
     }
     systemKeeps[index] = rng() < APP17_ENVIRONMENT_SYSTEM_RATIO ? 1 : 0;
+    if (deepSpaceReview) {
+      // A sparse, fine reference field; no anchor flares competing with papers.
+      sourceTypes[index] = 0;
+      sizes[index] = 4.5 + visibilitySeeds[index] * 1.2;
+      alphas[index] = 0.25 + visibilitySeeds[index] * 0.30;
+      aspectRatios[index] = 1;
+      coreStrengths[index] = 0.8;
+      haloStrengths[index] = 0.025;
+      rayStrengths[index] = 0;
+      twinkleAmplitudes[index] = 0;
+    }
     const packedOffset = index * 4;
     sourceShapes[packedOffset] = sourceTypes[index];
     sourceShapes[packedOffset + 1] = aspectRatios[index];
@@ -16956,6 +18465,9 @@ function createEnvironmentStarLayer(pixelRatio: number) {
   const material = new THREE.ShaderMaterial({
     uniforms: {
       uPixelRatio: { value: pixelRatio },
+      uDeepSpaceReview: { value: deepSpaceReview ? 1 : 0 },
+      uReviewCoreGain: { value: 1 },
+      uReviewCrispCore: { value: 0 },
       uFullscreenBlend: { value: 0 },
       uSystemBlend: { value: 0 },
       uAmbientTime: { value: 0 },
@@ -16976,6 +18488,8 @@ function createEnvironmentStarLayer(pixelRatio: number) {
       attribute vec4 sourceLight;
       attribute vec4 sourceMotion;
       uniform float uPixelRatio;
+      uniform float uDeepSpaceReview;
+      uniform float uReviewCoreGain;
       uniform float uFullscreenBlend;
       uniform float uSystemBlend;
       uniform float uAmbientTime;
@@ -16991,6 +18505,7 @@ function createEnvironmentStarLayer(pixelRatio: number) {
       varying float vCoreStrength;
       varying float vHaloStrength;
       varying float vRayStrength;
+      varying float vCarrierCss;
       void main() {
         float sourceType = sourceShape.x;
         float aspectRatio = sourceShape.y;
@@ -17008,10 +18523,15 @@ function createEnvironmentStarLayer(pixelRatio: number) {
         vSourceType = sourceType;
         vAspectRatio = aspectRatio;
         vSourceRotation = sourceRotation;
-        vCoreStrength = coreStrength;
+        vCoreStrength = coreStrength * uReviewCoreGain;
         vHaloStrength = haloStrength;
         vRayStrength = rayStrength;
         vec4 clipPosition = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        // Distant world-space sky remains beyond the tiny galaxy's fitted far
+        // plane without changing the data camera's near/far or star directions.
+        if (uDeepSpaceReview > 0.5 && clipPosition.w > 0.0) {
+          clipPosition.z = min(clipPosition.z, clipPosition.w * 0.9999);
+        }
         vec2 ndc = clipPosition.xy / max(0.0001, abs(clipPosition.w));
         vec2 envelopeOffset = (ndc - uDataEnvelope.xy) / max(uDataEnvelope.zw, vec2(0.05));
         float envelopeMetric = length(envelopeOffset);
@@ -17032,6 +18552,7 @@ function createEnvironmentStarLayer(pixelRatio: number) {
           * systemBrightness
           * max(0.5, twinkle);
         gl_PointSize = max(4.0, pointSize * uPixelRatio);
+        vCarrierCss = gl_PointSize / uPixelRatio;
         gl_Position = clipPosition;
       }
     `,
@@ -17044,6 +18565,13 @@ function createEnvironmentStarLayer(pixelRatio: number) {
       varying float vCoreStrength;
       varying float vHaloStrength;
       varying float vRayStrength;
+      varying float vCarrierCss;
+      uniform float uPixelRatio;
+      uniform float uReviewCrispCore;
+      float reviewDisk(vec2 p, float radius) {
+        float edge = 0.18 / uPixelRatio;
+        return 1.0 - smoothstep(radius - edge, radius + edge, length(p));
+      }
       void main() {
         vec2 uv = (gl_PointCoord - vec2(0.5)) * 2.0;
         float radius = length(uv);
@@ -17062,6 +18590,17 @@ function createEnvironmentStarLayer(pixelRatio: number) {
         float anchorMask = step(1.5, vSourceType);
 
         float microCore = exp(-circularRadiusSquared * 28.0) * vCoreStrength;
+        if (uReviewCrispCore > 0.5) {
+          // A covered compact core, not a wider Gaussian or pixel snapping.
+          vec2 p = (gl_PointCoord - 0.5) * vCarrierCss;
+          float coreRadius = max(0.60, 0.75 / uPixelRatio);
+          float tap = 0.25 / uPixelRatio;
+          float coverage = 0.25 * (reviewDisk(p + vec2(tap, tap), coreRadius)
+            + reviewDisk(p + vec2(-tap, tap), coreRadius)
+            + reviewDisk(p + vec2(tap, -tap), coreRadius)
+            + reviewDisk(p - vec2(tap, tap), coreRadius));
+          microCore = coverage * vCoreStrength;
+        }
         float microHalo = exp(-circularRadiusSquared * 5.6) * vHaloStrength;
         float compactCore = exp(-ellipseRadiusSquared * 16.0) * vCoreStrength;
         float compactBody = exp(-ellipseRadiusSquared * 3.6) * vHaloStrength;
@@ -17093,6 +18632,10 @@ function createEnvironmentStarLayer(pixelRatio: number) {
   object.visible = false;
   object.frustumCulled = false;
   object.renderOrder = -100;
+  if (deepSpaceReview) {
+    object.raycast = () => undefined;
+    object.userData.semanticRole = "ambient-non-semantic";
+  }
 
   return {
     object,
@@ -17107,6 +18650,12 @@ function createEnvironmentStarLayer(pixelRatio: number) {
     },
     setEnvelope: (centerX: number, centerY: number, radiusX: number, radiusY: number) => {
       material.uniforms.uDataEnvelope.value.set(centerX, centerY, radiusX, radiusY);
+    },
+    setReviewCoreGain: (gain: number) => {
+      material.uniforms.uReviewCoreGain.value = deepSpaceReview ? gain : 1;
+    },
+    setReviewCrispCore: (enabled: boolean) => {
+      material.uniforms.uReviewCrispCore.value = deepSpaceReview && enabled ? 1 : 0;
     },
     setCenter: (position: THREE.Vector3) => {
       object.position.copy(position);
@@ -17428,6 +18977,7 @@ function createPaperLayer(
   kind: App17SceneData["kind"],
   visualProfile: GalaxyVisualProfile = "analysis",
   dynamicPositions = false,
+  clarityCapable = false,
 ) {
   const count = papers.length;
   const positions = new Float32Array(count * 3);
@@ -17445,6 +18995,11 @@ function createPaperLayer(
   const agentLodWeights = new Float32Array(count);
   const agentLodStartWeights = new Float32Array(count);
   const agentLodTargetWeights = new Float32Array(count);
+  // Birth-only velocity carriers share the existing paper Points. No trail
+  // geometry, historical positions, or extra draw pass is allocated.
+  const birthVelocities = dynamicPositions ? new Float32Array(count * 3) : null;
+  const birthTrailMasks = dynamicPositions ? new Float32Array(count) : null;
+  let birthTrailEntityCount = -1;
   const topicKeys = papers.map((paper) => paper.topicKey);
   const paperIds = papers.map((paper) => paper.paperId);
   const color = new THREE.Color();
@@ -17488,10 +19043,19 @@ function createPaperLayer(
   const positionAttribute = new THREE.BufferAttribute(positions, 3);
   if (dynamicPositions) positionAttribute.setUsage(THREE.DynamicDrawUsage);
   geometry.setAttribute("position", positionAttribute);
-  geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-  geometry.setAttribute("semanticColor", new THREE.BufferAttribute(semanticColors, 3));
-  geometry.setAttribute("pointSize", new THREE.BufferAttribute(sizes, 1));
+  const colorAttribute = new THREE.BufferAttribute(colors, 3);
+  const semanticColorAttribute = new THREE.BufferAttribute(semanticColors, 3);
+  const sizeAttribute = new THREE.BufferAttribute(sizes, 1);
+  if (dynamicPositions) {
+    colorAttribute.setUsage(THREE.DynamicDrawUsage);
+    semanticColorAttribute.setUsage(THREE.DynamicDrawUsage);
+    sizeAttribute.setUsage(THREE.DynamicDrawUsage);
+  }
+  geometry.setAttribute("color", colorAttribute);
+  geometry.setAttribute("semanticColor", semanticColorAttribute);
+  geometry.setAttribute("pointSize", sizeAttribute);
   const alphaAttribute = new THREE.BufferAttribute(alphas, 1);
+  if (dynamicPositions) alphaAttribute.setUsage(THREE.DynamicDrawUsage);
   geometry.setAttribute("pointAlpha", alphaAttribute);
   const selectedMaskAttribute = new THREE.BufferAttribute(selectedMasks, 1);
   geometry.setAttribute("selectedMask", selectedMaskAttribute);
@@ -17513,12 +19077,22 @@ function createPaperLayer(
   geometry.setAttribute("agentFocusRole", agentFocusRoleAttribute);
   const agentLodWeightAttribute = new THREE.BufferAttribute(agentLodWeights, 1);
   geometry.setAttribute("agentLodWeight", agentLodWeightAttribute);
+  const birthVelocityAttribute = birthVelocities
+    ? new THREE.BufferAttribute(birthVelocities, 3).setUsage(THREE.DynamicDrawUsage) : null;
+  const birthTrailMaskAttribute = birthTrailMasks
+    ? new THREE.BufferAttribute(birthTrailMasks, 1).setUsage(THREE.DynamicDrawUsage) : null;
+  if (birthVelocityAttribute && birthTrailMaskAttribute) {
+    geometry.setAttribute("birthVelocity", birthVelocityAttribute);
+    geometry.setAttribute("birthTrailMask", birthTrailMaskAttribute);
+  }
 
   const coreMaterial = createPaperMaterial(
     pixelRatio,
     kind,
     visualProfile,
     "core",
+    dynamicPositions,
+    clarityCapable,
   );
   const coreObject = new THREE.Points(geometry, coreMaterial);
   coreObject.frustumCulled = false;
@@ -17795,6 +19369,66 @@ function createPaperLayer(
       }
       return selected;
     },
+    setBirthTrailOpacity: (opacity: number) => {
+      if (!dynamicPositions) return;
+      coreMaterial.uniforms.uBirthTrailOpacity.value = THREE.MathUtils.clamp(opacity, 0, 1);
+    },
+    applyBirthFrame: (frames: readonly GalaxyBirthCanvasPaperFrame[], focusHotspotId = "",
+      screenStyles?: ReadonlyMap<string, ReturnType<typeof resolveGalaxyBirthScreenPresentation>>) => {
+      if (clarityCapable) coreMaterial.uniforms.uBirthClarityEnabled.value = screenStyles ? 1 : 0;
+      const updateCount = Math.min(frames.length, count);
+      let birthIdentityChanged = birthTrailEntityCount !== updateCount;
+      for (let index = 0; index < updateCount; index += 1) {
+        const frame = frames[index];
+        const slot = frame.particleIndex;
+        if (slot < 0 || slot >= count) continue;
+        birthIdentityChanged ||= paperIds[slot] !== frame.paperId;
+        paperIds[slot] = frame.paperId;
+        topicKeys[slot] = frame.hotspotId || "__birth-unassigned";
+        positions[slot * 3] = frame.position.x;
+        positions[slot * 3 + 1] = frame.position.y;
+        positions[slot * 3 + 2] = frame.position.z;
+        color.set(frame.color);
+        colors[slot * 3] = color.r;
+        colors[slot * 3 + 1] = color.g;
+        colors[slot * 3 + 2] = color.b;
+        semanticColors[slot * 3] = color.r;
+        semanticColors[slot * 3 + 1] = color.g;
+        semanticColors[slot * 3 + 2] = color.b;
+        sizes[slot] = frame.size;
+        const focusAlpha = !screenStyles && focusHotspotId && frame.hotspotId !== focusHotspotId ? 0.34 : 1;
+        alphas[slot] = frame.alpha * focusAlpha;
+        originalAlphas[slot] = frame.alpha * focusAlpha;
+        if (birthVelocities) {
+          // Gate A is static: reuse the trail velocity carrier instead of spending
+          // another vertex attribute (the shared shader already uses the GPU budget).
+          const style = clarityCapable && screenStyles
+            ? screenStyles.get(frame.paperId) ?? { coreDiameterCss: 1.5, coreGain: 1, haloStrength: 0.02 }
+            : undefined;
+          birthVelocities[slot * 3] = style?.coreDiameterCss ?? frame.velocity.x;
+          birthVelocities[slot * 3 + 1] = style?.coreGain ?? frame.velocity.y;
+          birthVelocities[slot * 3 + 2] = style?.haloStrength ?? frame.velocity.z;
+        }
+      }
+      if (birthTrailMasks && birthIdentityChanged) {
+        birthTrailEntityCount = updateCount;
+        birthTrailMasks.fill(0);
+        frames.slice(0, updateCount)
+          .map((frame) => ({ frame, rank: stableHash(`galaxy-birth-trail:${frame.paperId}`) }))
+          .sort((left, right) => left.rank - right.rank || left.frame.paperId.localeCompare(right.frame.paperId))
+          .slice(0, Math.floor(updateCount * 0.2))
+          .forEach(({ frame }) => {
+            if (frame.particleIndex >= 0 && frame.particleIndex < count) birthTrailMasks[frame.particleIndex] = 1;
+          });
+        if (birthTrailMaskAttribute) birthTrailMaskAttribute.needsUpdate = true;
+      }
+      if (birthVelocityAttribute) birthVelocityAttribute.needsUpdate = true;
+      positionAttribute.needsUpdate = true;
+      colorAttribute.needsUpdate = true;
+      semanticColorAttribute.needsUpdate = true;
+      sizeAttribute.needsUpdate = true;
+      alphaAttribute.needsUpdate = true;
+    },
     setHiddenPaperIds: (hiddenPaperIds: Set<string>) => {
       for (let index = 0; index < alphas.length; index += 1) {
         alphas[index] = hiddenPaperIds.has(paperIds[index]) ? 0 : originalAlphas[index];
@@ -17818,11 +19452,41 @@ function createPaperLayer(
   };
 }
 
+/** DEV static review overlay: modify only the already-updated hotspot attributes. */
+function applyOrganicReviewHotspotStyles(
+  points: THREE.Points,
+  frames: readonly GalaxyBirthCanvasHotspotFrame[],
+  catalog: ReadonlyMap<string, Readonly<{ paperCount: number }>>,
+  focusedHotspotId: string,
+) {
+  const sizes = points.geometry.getAttribute("pointSize") as THREE.BufferAttribute;
+  const intensities = points.geometry.getAttribute("pointIntensity") as THREE.BufferAttribute;
+  const halos = points.geometry.getAttribute("haloStrength") as THREE.BufferAttribute;
+  const counts = [...catalog.values()].map((item) => item.paperCount);
+  if (counts.length === 0) return;
+  const minimumCount = Math.min(...counts);
+  const maximumCount = Math.max(...counts);
+  for (let index = 0; index < Math.min(frames.length, sizes.count); index += 1) {
+    const frame = frames[index];
+    const organic = catalog.get(frame.hotspotId);
+    if (!organic) continue;
+    const style = galaxyBirthOrganicHotspotStyle(organic.paperCount, minimumCount, maximumCount);
+    const backgroundScale = focusedHotspotId && frame.hotspotId !== focusedHotspotId ? 0.38 : 1;
+    sizes.setX(index, style.carrierDiameterCss);
+    intensities.setX(index, frame.alpha * style.coreIntensity * backgroundScale);
+    halos.setX(index, frame.alpha * style.haloStrength * backgroundScale);
+  }
+  sizes.needsUpdate = true;
+  intensities.needsUpdate = true;
+  halos.needsUpdate = true;
+}
+
 function createHotspotLayer(
   hotspots: App17RenderPoint[],
   pixelRatio: number,
   kind: App17SceneData["kind"],
   visualProfile: GalaxyVisualProfile = "analysis",
+  dynamicBirth = false,
 ) {
   const count = hotspots.length;
   const positions = new Float32Array(count * 3);
@@ -17874,15 +19538,33 @@ function createHotspotLayer(
   });
 
   const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-  geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-  geometry.setAttribute("pointSize", new THREE.BufferAttribute(sizes, 1));
-  geometry.setAttribute("pointIntensity", new THREE.BufferAttribute(pointIntensities, 1));
-  geometry.setAttribute("haloStrength", new THREE.BufferAttribute(haloStrengths, 1));
-  geometry.setAttribute("rayStrength", new THREE.BufferAttribute(rayStrengths, 1));
-  geometry.setAttribute("breathPhase", new THREE.BufferAttribute(breathPhases, 1));
-  geometry.setAttribute("breathSpeed", new THREE.BufferAttribute(breathSpeeds, 1));
-  geometry.setAttribute("breathAmplitude", new THREE.BufferAttribute(breathAmplitudes, 1));
+  const positionAttribute = new THREE.BufferAttribute(positions, 3);
+  const colorAttribute = new THREE.BufferAttribute(colors, 3);
+  const sizeAttribute = new THREE.BufferAttribute(sizes, 1);
+  const intensityAttribute = new THREE.BufferAttribute(pointIntensities, 1);
+  const haloAttribute = new THREE.BufferAttribute(haloStrengths, 1);
+  const rayAttribute = new THREE.BufferAttribute(rayStrengths, 1);
+  if (dynamicBirth) {
+    [positionAttribute, colorAttribute, sizeAttribute, intensityAttribute, haloAttribute, rayAttribute]
+      .forEach((attribute) => attribute.setUsage(THREE.DynamicDrawUsage));
+  }
+  geometry.setAttribute("position", positionAttribute);
+  geometry.setAttribute("color", colorAttribute);
+  geometry.setAttribute("pointSize", sizeAttribute);
+  geometry.setAttribute("pointIntensity", intensityAttribute);
+  geometry.setAttribute("haloStrength", haloAttribute);
+  geometry.setAttribute("rayStrength", rayAttribute);
+  const breathPhaseAttribute = new THREE.BufferAttribute(breathPhases, 1);
+  const breathSpeedAttribute = new THREE.BufferAttribute(breathSpeeds, 1);
+  const breathAmplitudeAttribute = new THREE.BufferAttribute(breathAmplitudes, 1);
+  if (dynamicBirth) {
+    breathPhaseAttribute.setUsage(THREE.DynamicDrawUsage);
+    breathSpeedAttribute.setUsage(THREE.DynamicDrawUsage);
+    breathAmplitudeAttribute.setUsage(THREE.DynamicDrawUsage);
+  }
+  geometry.setAttribute("breathPhase", breathPhaseAttribute);
+  geometry.setAttribute("breathSpeed", breathSpeedAttribute);
+  geometry.setAttribute("breathAmplitude", breathAmplitudeAttribute);
   const selectedMaskAttribute = new THREE.BufferAttribute(selectedMasks, 1);
   geometry.setAttribute("selectedMask", selectedMaskAttribute);
   const crossfadeMaskAttribute = new THREE.BufferAttribute(crossfadeMasks, 1);
@@ -17897,6 +19579,7 @@ function createHotspotLayer(
     kind,
     visualProfile,
     "core",
+    dynamicBirth,
   );
   const coreObject = new THREE.Points(geometry, coreMaterial);
   coreObject.frustumCulled = false;
@@ -18011,9 +19694,253 @@ function createHotspotLayer(
       }
       if (changed) sphereBlendAttribute.needsUpdate = true;
     },
+    applyBirthFrame: (frames: readonly GalaxyBirthCanvasHotspotFrame[]) => {
+      sizes.fill(0);
+      pointIntensities.fill(0);
+      haloStrengths.fill(0);
+      rayStrengths.fill(0);
+      const updateCount = Math.min(frames.length, count);
+      for (let index = 0; index < updateCount; index += 1) {
+        const frame = frames[index];
+        hotspotIds[index] = frame.hotspotId;
+        topicKeys[index] = frame.hotspotId;
+        positions[index * 3] = frame.position.x;
+        positions[index * 3 + 1] = frame.position.y;
+        positions[index * 3 + 2] = frame.position.z;
+        color.set(frame.color);
+        colors[index * 3] = color.r;
+        colors[index * 3 + 1] = color.g;
+        colors[index * 3 + 2] = color.b;
+        sizes[index] = Math.max(8, Math.min(18, frame.size * 0.46));
+        pointIntensities[index] = frame.alpha * 0.78;
+        haloStrengths[index] = frame.alpha * 0.14;
+        breathPhases[index] = stableHash(`galaxy-birth-protostar:${frame.hotspotId}`) / 4294967296 * Math.PI * 2;
+        breathSpeeds[index] = Math.PI * 2 / 11.5;
+        breathAmplitudes[index] = 0.035;
+      }
+      positionAttribute.needsUpdate = true;
+      colorAttribute.needsUpdate = true;
+      sizeAttribute.needsUpdate = true;
+      intensityAttribute.needsUpdate = true;
+      haloAttribute.needsUpdate = true;
+      rayAttribute.needsUpdate = true;
+      breathPhaseAttribute.needsUpdate = true;
+      breathSpeedAttribute.needsUpdate = true;
+      breathAmplitudeAttribute.needsUpdate = true;
+    },
     dispose: () => {
       geometry.dispose();
       materials.forEach((material) => material.dispose());
+    },
+  };
+}
+
+function createGalaxyBirthAmbientDustLayer(requestedCount: number, pixelRatio: number, fineOnly = false) {
+  const count = Math.max(1, Math.min(2_048, Math.floor(requestedCount)));
+  const cloudCount = fineOnly ? 0 : Math.min(64, count);
+  const dustCount = count - cloudCount;
+  const positions = new Float32Array(count * 3);
+  const seeds = new Float32Array(count);
+  const sizes = new Float32Array(count);
+  const alphas = new Float32Array(count);
+  const cloudMasks = new Float32Array(count);
+  for (let index = 0; index < count; index += 1) {
+    const cloud = index < cloudCount;
+    const seed = stableHash(`galaxy-birth-ambient:${index}`) / 4294967296;
+    const lobe = cloud ? index % 7 : stableHash(`galaxy-birth-ambient-lobe:${index}`) % 7;
+    const lobeAngle = (lobe / 7) * Math.PI * 2 + 0.34;
+    const lobeRadius = lobe === 0 ? 0.2 : 0.62 + lobe * 0.12;
+    const lobeCenterX = Math.cos(lobeAngle) * lobeRadius;
+    const lobeCenterY = ((lobe % 3) - 1) * 0.34;
+    const lobeCenterZ = Math.sin(lobeAngle) * lobeRadius * 0.72;
+    const azimuth = seed * Math.PI * 2;
+    const vertical = ((stableHash(`galaxy-birth-ambient-y:${index}`) / 4294967296) * 2) - 1;
+    const planar = Math.sqrt(Math.max(0, 1 - vertical * vertical));
+    const radiusUnit = stableHash(`galaxy-birth-ambient-r:${index}`) / 4294967296;
+    const radius = 0.08 + Math.pow(radiusUnit, 0.75) * (cloud ? 0.7 : lobe === 0 ? 1.6 : 1.0);
+    positions[index * 3] = lobeCenterX + Math.cos(azimuth) * planar * radius * 1.35;
+    positions[index * 3 + 1] = lobeCenterY + vertical * radius * 0.64;
+    positions[index * 3 + 2] = lobeCenterZ + Math.sin(azimuth) * planar * radius * 0.88;
+    seeds[index] = seed;
+    const sizeUnit = stableHash(`galaxy-birth-ambient-size:${index}`) / 4294967296;
+    const alphaUnit = stableHash(`galaxy-birth-ambient-alpha:${index}`) / 4294967296;
+    sizes[index] = cloud ? 24 + sizeUnit * 72 : 1.2 + sizeUnit * 1.65;
+    alphas[index] = cloud ? 0.13 + alphaUnit * 0.07 : 0.12 + alphaUnit * 0.14;
+    cloudMasks[index] = cloud ? 1 : 0;
+    if (fineOnly) {
+      const p = sampleNebulaBirthPosition(`ambient-fine:${index}`);
+      positions[index * 3] = p[0]; positions[index * 3 + 1] = p[1]; positions[index * 3 + 2] = p[2];
+      sizes[index] = 0.8 + sizeUnit * 0.9;
+      alphas[index] = 0.1 + alphaUnit * 0.1;
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute("dustSeed", new THREE.BufferAttribute(seeds, 1));
+  geometry.setAttribute("pointSize", new THREE.BufferAttribute(sizes, 1));
+  geometry.setAttribute("pointAlpha", new THREE.BufferAttribute(alphas, 1));
+  geometry.setAttribute("cloudMask", new THREE.BufferAttribute(cloudMasks, 1));
+  const material = new THREE.ShaderMaterial({
+    uniforms: {
+      uPixelRatio: { value: pixelRatio },
+      uTime: { value: 0 },
+      uOpacity: { value: 1 },
+    },
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    blending: THREE.NormalBlending,
+    toneMapped: false,
+    vertexShader: `
+      attribute float dustSeed;
+      attribute float pointSize;
+      attribute float pointAlpha;
+      attribute float cloudMask;
+      uniform float uPixelRatio;
+      uniform float uTime;
+      uniform float uOpacity;
+      varying float vAlpha;
+      varying float vSeed;
+      varying float vCloud;
+      void main() {
+        vSeed = dustSeed;
+        vCloud = cloudMask;
+        vAlpha = pointAlpha * uOpacity;
+        vec3 drift = vec3(
+          sin(uTime * 0.055 + dustSeed * 31.0),
+          cos(uTime * 0.043 + dustSeed * 23.0),
+          sin(uTime * 0.037 + dustSeed * 17.0)
+        ) * mix(0.026, 0.045, cloudMask);
+        vec4 mvPosition = modelViewMatrix * vec4(position + drift, 1.0);
+        float distanceScale = clamp(8.0 / max(1.0, -mvPosition.z), 0.55, 1.1);
+        float cssSize = mix(clamp(pointSize * distanceScale, 1.0, 3.2), clamp(pointSize * distanceScale, 24.0, 96.0), cloudMask);
+        gl_PointSize = cssSize * uPixelRatio;
+        gl_Position = projectionMatrix * mvPosition;
+      }
+    `,
+    fragmentShader: `
+      varying float vAlpha;
+      varying float vSeed;
+      varying float vCloud;
+      uniform float uTime;
+      void main() {
+        vec2 point = (gl_PointCoord - vec2(0.5)) * 2.0;
+        float angle = vSeed * 6.2831853;
+        vec2 rotated = mat2(cos(angle), -sin(angle), sin(angle), cos(angle)) * point;
+        vec2 shapePoint = mix(point, rotated * vec2(0.92, 1.42), vCloud);
+        float radius = length(shapePoint);
+        float wisps = 0.72 + 0.15 * sin(rotated.x * 5.0 + vSeed * 19.0 + uTime * 0.025)
+          + 0.13 * cos(rotated.y * 7.0 + rotated.x * 3.0 + vSeed * 31.0);
+        float dust = exp(-radius * radius * mix(3.0, 2.2, vCloud))
+          * (1.0 - smoothstep(0.7, 1.0, length(point)))
+          * mix(1.0, wisps, vCloud);
+        float alpha = dust * vAlpha;
+        if (alpha < 0.002) discard;
+        vec3 blueGray = mix(vec3(0.34, 0.43, 0.56), vec3(0.54, 0.63, 0.74), vSeed);
+        gl_FragColor = vec4(blueGray, alpha);
+      }
+    `,
+  });
+  material.name = "GalaxyBirthAmbientNonSemantic";
+  const object = new THREE.Points(geometry, material);
+  object.name = "galaxy-birth-ambient-non-semantic";
+  object.frustumCulled = false;
+  object.renderOrder = -4;
+  object.userData.semanticRole = "ambient-non-semantic";
+  object.userData.semanticEntity = false;
+  object.userData.pickable = false;
+  object.userData.cloudCount = cloudCount;
+  object.userData.dustCount = dustCount;
+  object.raycast = () => undefined;
+  let timeSeconds = 0;
+  let currentOpacity = 1;
+  return {
+    object,
+    count,
+    cloudCount,
+    dustCount,
+    getOpacity: () => currentOpacity,
+    setStaticOpacity: (opacity: number) => {
+      currentOpacity = THREE.MathUtils.clamp(opacity, 0, 1);
+      material.uniforms.uOpacity.value = currentOpacity;
+      material.uniforms.uTime.value = 0;
+    },
+    advance: (deltaSeconds: number, paused: boolean, opacity: number) => {
+      if (paused) return;
+      // The caller supplies the shared playback delta, including long-frame
+      // clamping. Opacity and drift advance on that same clock.
+      const dt = Math.max(0, deltaSeconds);
+      timeSeconds += dt;
+      currentOpacity += (THREE.MathUtils.clamp(opacity, 0, 1) - currentOpacity) * (1 - Math.exp(-dt * 2.8));
+      material.uniforms.uTime.value = timeSeconds;
+      material.uniforms.uOpacity.value = currentOpacity;
+    },
+    setPixelRatio: (nextPixelRatio: number) => {
+      material.uniforms.uPixelRatio.value = nextPixelRatio;
+    },
+    dispose: () => {
+      geometry.dispose();
+      material.dispose();
+    },
+  };
+}
+
+function createGalaxyBirthLineageLayer(maximumRelations: number) {
+  const positions = new Float32Array(Math.max(1, maximumRelations) * 6);
+  const colors = new Float32Array(Math.max(1, maximumRelations) * 6);
+  const geometry = new THREE.BufferGeometry();
+  const positionAttribute = new THREE.BufferAttribute(positions, 3);
+  const colorAttribute = new THREE.BufferAttribute(colors, 3);
+  positionAttribute.setUsage(THREE.DynamicDrawUsage);
+  colorAttribute.setUsage(THREE.DynamicDrawUsage);
+  geometry.setAttribute("position", positionAttribute);
+  geometry.setAttribute("color", colorAttribute);
+  geometry.setDrawRange(0, 0);
+  const material = new THREE.LineBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.24,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  const object = new THREE.LineSegments(geometry, material);
+  object.frustumCulled = false;
+  object.renderOrder = 0;
+  const relationColor = new THREE.Color();
+  return {
+    object,
+    setRelations: (relations: readonly GalaxyBirthCanvasLineageFrame[]) => {
+      const count = Math.min(relations.length, maximumRelations);
+      for (let index = 0; index < count; index += 1) {
+        const relation = relations[index];
+        const offset = index * 6;
+        positions[offset] = relation.from.x;
+        positions[offset + 1] = relation.from.y;
+        positions[offset + 2] = relation.from.z;
+        positions[offset + 3] = relation.to.x;
+        positions[offset + 4] = relation.to.y;
+        positions[offset + 5] = relation.to.z;
+        relationColor.set(
+          relation.relationType === "identity"
+            ? "#8fd7ff"
+            : relation.relationType === "equivalent"
+              ? "#b9a7ff"
+              : "#7fe1c0",
+        );
+        for (let vertex = 0; vertex < 2; vertex += 1) {
+          const colorOffset = offset + vertex * 3;
+          colors[colorOffset] = relationColor.r;
+          colors[colorOffset + 1] = relationColor.g;
+          colors[colorOffset + 2] = relationColor.b;
+        }
+      }
+      geometry.setDrawRange(0, count * 2);
+      positionAttribute.needsUpdate = true;
+      colorAttribute.needsUpdate = true;
+    },
+    dispose: () => {
+      geometry.dispose();
+      material.dispose();
     },
   };
 }
@@ -19325,6 +21252,8 @@ function createPaperMaterial(
   kind: App17SceneData["kind"],
   visualProfile: GalaxyVisualProfile = "analysis",
   channel: "core" | "optical" = "core",
+  birthObserver = false,
+  clarityCapable = false,
 ) {
   const agentTheory = visualProfile === "agent-theory";
   const opticalPass = agentTheory && channel === "optical";
@@ -19347,6 +21276,8 @@ function createPaperMaterial(
       uViewportHeight: { value: 900 },
       uAgentFocusBlend: { value: 0 },
       uAgentFocusBackgroundBlend: { value: 0 },
+      ...(birthObserver ? { uBirthTrailOpacity: { value: 0 } } : {}),
+      ...(clarityCapable ? { uBirthClarityEnabled: { value: 0 } } : {}),
     },
     transparent: true,
     depthWrite: agentTheory && !opticalPass,
@@ -19365,6 +21296,19 @@ function createPaperMaterial(
       attribute float stellarRayStrength;
       attribute float agentLodWeight;
       attribute float agentFocusRole;
+      ${clarityCapable ? `
+      uniform float uBirthClarityEnabled;
+      varying vec2 vBirthScreenLight;
+      ` : ""}
+      ${birthObserver ? `
+      attribute vec3 birthVelocity;
+      attribute float birthTrailMask;
+      uniform float uBirthTrailOpacity;
+      varying vec2 vBirthTrailDirection;
+      varying float vBirthTrailCssLength;
+      varying float vBirthTrailStrength;
+      varying float vBirthCarrierCssSize;
+      ` : ""}
       uniform float uPixelRatio;
       uniform float uMinimumCssSize;
       uniform float uDistanceAttenuation;
@@ -19491,14 +21435,37 @@ function createPaperMaterial(
           ? opticalPass
             ? "clamp(max(angularCssSize, minimumAgentCssSize) * 1.65, 2.2, 7.9)"
             : "clamp(max(angularCssSize, minimumAgentCssSize), minimumAgentCssSize, 4.8)"
-          : "baseCssSize"}) * mix(1.0, focusSize, effectiveFocus);
+          : birthObserver
+            ? "clamp(max(pointSize * 0.72, 1.05) * displayScale, 1.05, 2.4)"
+            : "baseCssSize"}) * mix(1.0, focusSize, effectiveFocus);
         vCssSize = ${agentTheory
           ? opticalPass
             ? "min(vCssSize, 8.4)"
             : "min(vCssSize, 4.8)"
           : "vCssSize"};
+        ${clarityCapable ? `
+        if (uBirthClarityEnabled > 0.5) vCssSize = birthVelocity.x;
+        vBirthScreenLight = birthVelocity.yz;
+        ` : ""}
         gl_PointSize = max(1.0, vCssSize) * uPixelRatio;
         gl_Position = projectionMatrix * mvPosition;
+        ${birthObserver ? `
+        ${clarityCapable ? `
+        vec3 trailVelocity = uBirthClarityEnabled > 0.5 ? vec3(0.0) : birthVelocity;
+        vec4 velocityClip = projectionMatrix * vec4(mat3(modelViewMatrix) * trailVelocity, 0.0);
+        ` : "vec4 velocityClip = projectionMatrix * vec4(mat3(modelViewMatrix) * birthVelocity, 0.0);"}
+        vec2 velocityNdc = (velocityClip.xy * gl_Position.w - gl_Position.xy * velocityClip.w)
+          / max(0.0001, gl_Position.w * gl_Position.w);
+        float viewportAspect = projectionMatrix[1][1] / max(0.0001, projectionMatrix[0][0]);
+        vec2 velocityCss = velocityNdc * vec2(uViewportHeight * viewportAspect, uViewportHeight) * 0.5;
+        float speedCss = length(velocityCss);
+        vBirthTrailDirection = speedCss > 0.001 ? velocityCss / speedCss : vec2(1.0, 0.0);
+        vBirthTrailStrength = birthTrailMask * uBirthTrailOpacity * smoothstep(2.0, 16.0, speedCss);
+        ${clarityCapable ? "if (uBirthClarityEnabled > 0.5) vBirthTrailStrength = 0.0;" : ""}
+        vBirthTrailCssLength = min(8.0, speedCss * 0.10) * step(0.001, vBirthTrailStrength);
+        vBirthCarrierCssSize = max(vCssSize + 1.5, 2.0 * (vBirthTrailCssLength + vCssSize * 0.5 + 0.5));
+        gl_PointSize = vBirthCarrierCssSize * uPixelRatio;
+        ` : ""}
       }
     `,
     fragmentShader: agentTheory ? (opticalPass ? `
@@ -19606,7 +21573,63 @@ function createPaperMaterial(
           + coreEnergy * mix(0.10, 0.24, vAgentNearness);
         gl_FragColor = vec4(color * min(radianceCeiling, coreRadiance), alpha);
       }
-    `) : `
+    `) : birthObserver ? `
+      ${clarityCapable ? `
+      uniform float uBirthClarityEnabled;
+      uniform float uPixelRatio;
+      varying vec2 vBirthScreenLight;
+      // Four subpixel coverage taps keep the narrow rim continuous as a tiny
+      // core crosses pixel boundaries. No snapped positions or full-screen sharpen.
+      float clarityDisk(vec2 p, float r) {
+        float edge = 0.18 / uPixelRatio;
+        return 1.0 - smoothstep(r - edge, r + edge, length(p));
+      }
+      float clarityCoverage(vec2 p, float r) {
+        float tap = 0.25 / uPixelRatio;
+        return 0.25 * (clarityDisk(p + vec2(tap, tap), r)
+          + clarityDisk(p + vec2(-tap, tap), r)
+          + clarityDisk(p + vec2(tap, -tap), r)
+          + clarityDisk(p - vec2(tap, tap), r));
+      }
+      ` : ""}
+      varying vec3 vColor;
+      varying float vAlpha;
+      varying float vCssSize;
+      varying vec2 vBirthTrailDirection;
+      varying float vBirthTrailCssLength;
+      varying float vBirthTrailStrength;
+      varying float vBirthCarrierCssSize;
+      void main() {
+        if (vAlpha <= 0.001) discard;
+        vec2 pointCss = (gl_PointCoord - vec2(0.5)) * vBirthCarrierCssSize;
+        pointCss.y *= -1.0;
+        float radiusCss = length(pointCss);
+        float coreRadius = vCssSize * 0.5;
+        float antialias = max(fwidth(radiusCss) * 0.65, 0.18);
+        float sharpCore = 1.0 - smoothstep(max(0.0, coreRadius - antialias), coreRadius + antialias, radiusCss);
+        float compactHalo = exp(-radiusCss * radiusCss / max(0.25, coreRadius * coreRadius * 2.1)) * 0.065;
+        ${clarityCapable ? `
+        float coreGain = 1.0;
+        if (uBirthClarityEnabled > 0.5) {
+          sharpCore = clarityCoverage(pointCss, coreRadius);
+          compactHalo = exp(-radiusCss * radiusCss / max(0.25, coreRadius * coreRadius * 1.35)) * vBirthScreenLight.y;
+          coreGain = vBirthScreenLight.x;
+        }
+        ` : ""}
+        float behind = -dot(pointCss, vBirthTrailDirection);
+        float across = dot(pointCss, vec2(-vBirthTrailDirection.y, vBirthTrailDirection.x));
+        float tailProgress = clamp(behind / max(0.01, vBirthTrailCssLength), 0.0, 1.0);
+        float tail = exp(-across * across / 0.22) * pow(1.0 - tailProgress, 1.6)
+          * smoothstep(0.0, 0.7, behind)
+          * (1.0 - smoothstep(max(0.0, vBirthTrailCssLength - 0.6), max(0.01, vBirthTrailCssLength), behind))
+          * vBirthTrailStrength * 0.18;
+        float alpha = vAlpha * min(0.98, sharpCore * 0.92 ${clarityCapable ? "* coreGain" : ""} + compactHalo + tail);
+        vec3 lowChromaShell = mix(vec3(0.94, 0.965, 0.99), vColor, 0.14);
+        vec3 finalColor = mix(lowChromaShell, vec3(1.0), sharpCore * 0.88);
+        if (alpha < 0.006) discard;
+        gl_FragColor = vec4(finalColor, alpha);
+      }
+    ` : `
       varying vec3 vColor;
       varying float vAlpha;
       varying float vCssSize;
@@ -19630,7 +21653,9 @@ function createPaperMaterial(
     ? opticalPass
       ? "AgentTheoryPaperOptical"
       : "AgentTheoryPaperCore"
-    : `AnalysisPaperPSF:${kind}`;
+    : birthObserver
+      ? "GalaxyBirthPaperCrispCore"
+      : `AnalysisPaperPSF:${kind}`;
   return material;
 }
 
@@ -19655,6 +21680,7 @@ function createHotspotPointSourceMaterial(
   kind: App17SceneData["kind"],
   visualProfile: GalaxyVisualProfile = "analysis",
   channel: "core" | "optical" = "core",
+  birthObserver = false,
 ) {
   const agentTheory = visualProfile === "agent-theory";
   const opticalPass = agentTheory && channel === "optical";
@@ -19679,7 +21705,9 @@ function createHotspotPointSourceMaterial(
     transparent: true,
     depthWrite: agentTheory && !opticalPass,
     depthTest: true,
-    blending: opticalPass
+    blending: birthObserver
+      ? THREE.NormalBlending
+      : opticalPass
       ? THREE.AdditiveBlending
       : agentTheory
         ? THREE.NormalBlending

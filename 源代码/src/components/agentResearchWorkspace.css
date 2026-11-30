@@ -1,0 +1,220 @@
+.agent-tool-launcher { position: relative; display: flex; align-items: center; }
+
+/* Capture the backdrop once per shell; list rows and tool content stay unfiltered. */
+.agent-tool-launcher__menu,
+.agent-research-workspace {
+  border: 1px solid rgba(215, 234, 253, 0.16);
+  border-top-color: rgba(243, 250, 255, 0.26);
+  border-left-color: rgba(222, 239, 255, 0.18);
+  background: var(--sidera-panel-glass-sheen), var(--sidera-dialog-glass-fill);
+  box-shadow: var(--sidera-panel-glass-shadow);
+  color: rgba(241, 247, 253, 0.90);
+  -webkit-backdrop-filter: blur(var(--sidera-dialog-glass-blur)) saturate(var(--sidera-dialog-glass-saturation));
+  backdrop-filter: blur(var(--sidera-dialog-glass-blur)) saturate(var(--sidera-dialog-glass-saturation));
+}
+
+.agent-tool-launcher__menu {
+  /* Nested glass cannot reliably blur sibling text; the popup must also obscure it. */
+  --sidera-menu-glass-fill: rgba(8, 14, 22, 0.96);
+  --sidera-menu-glass-blur: 16px;
+  background: var(--sidera-panel-glass-sheen), var(--sidera-menu-glass-fill);
+  -webkit-backdrop-filter: blur(var(--sidera-menu-glass-blur)) saturate(var(--sidera-dialog-glass-saturation));
+  backdrop-filter: blur(var(--sidera-menu-glass-blur)) saturate(var(--sidera-dialog-glass-saturation));
+  position: absolute;
+  bottom: 44px;
+  left: 0;
+  z-index: 45;
+  display: grid;
+  gap: 2px;
+  width: max-content;
+  max-width: calc(100vw - 24px);
+  box-sizing: border-box;
+  padding: 5px;
+  overflow: auto;
+  border-radius: 12px;
+}
+.agent-tool-launcher__menu button {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: rgba(235, 245, 255, 0.86);
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: left;
+}
+.agent-tool-launcher__menu button > svg { flex: 0 0 auto; color: rgba(197, 220, 245, 0.76); }
+.agent-tool-launcher__menu button > span { display: grid; min-width: 0; }
+.agent-tool-launcher__menu strong { overflow: hidden; font-size: 11px; font-weight: 500; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+/* Keep the descriptions accessible, but out of the compact menu's layout. */
+.agent-tool-launcher__menu small { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+.agent-tool-launcher__menu button:hover,
+.agent-tool-launcher__menu button:focus-visible { border-color: rgba(223, 238, 255, 0.13); background: rgba(207, 231, 255, 0.07); }
+.agent-tool-launcher__menu .agent-tool-launcher__close { min-height: 28px; margin-top: 3px; border-top-color: rgba(217, 233, 253, 0.10); border-radius: 0 0 6px 6px; color: rgba(208, 224, 242, 0.75); font-size: 10px; }
+
+@supports ((mask-composite: exclude) or (-webkit-mask-composite: xor)) {
+  .agent-tool-launcher__menu::before,
+  .agent-research-workspace::before {
+    position: absolute;
+    inset: 0;
+    padding: 1px;
+    border-radius: inherit;
+    background: var(--sidera-panel-glass-rim);
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    content: "";
+    pointer-events: none;
+  }
+  /* Paint the one-pixel rim above the entire tool content stack, never its controls. */
+  .agent-research-workspace::before { z-index: 1; pointer-events: none; }
+}
+.agent-research-scope { display: flex; align-items: center; gap: 8px; padding: 8px 4px; font-size: 12px; color: #b8d5f5; }
+.agent-research-scope span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-research-scope button { padding: 4px; }
+.agent-research-scope-record { display: block; margin-top: 6px; color: #9cbada; font-size: 11px; }
+.agent-reading-draft-confirm { flex: 0 0 auto; margin: 4px 0 8px; padding: 8px; border: 1px solid rgba(217, 233, 253, 0.14); border-radius: 9px; font-size: 11px; line-height: 1.5; }
+.agent-reading-draft-confirm p { margin: 0 0 4px; }
+.agent-reading-draft-confirm > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #b8d5f5; }
+.agent-reading-draft-confirm > div { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.agent-reading-draft-confirm button { min-height: 28px; padding: 4px 8px; border: 1px solid rgba(217, 233, 253, 0.14); border-radius: 7px; background: transparent; color: inherit; font: inherit; }
+.agent-reading-draft-confirm button:focus-visible { outline: 2px solid rgba(170, 206, 247, 0.80); outline-offset: 2px; }
+.agent-research-tabs { display: none; }
+/* Wide workspace: tools on the left, the existing 400px conversation on the right. */
+.agent-research-workspace { position: absolute; z-index: 22; inset: 58px 432px 16px 16px; border-radius: 24px; overflow: hidden; }
+.agent-research-workspace[hidden] { display: none; }
+.agent-dual-page[data-tool-workspace="true"] .agent-dual-dialog { top: 58px; right: 16px; left: auto; bottom: 16px; width: 400px; max-width: 400px; min-height: 0; transform: none; display: flex; flex-direction: column; }
+.agent-dual-page[data-tool-workspace="true"] .agent-dual-dialog__reading-shell { flex: 1; min-height: 0; overflow: hidden; }
+.agent-dual-page[data-tool-workspace="true"] .agent-dual-dialog__reading-content { height: 100%; display: flex; flex-direction: column; }
+.agent-dual-page[data-tool-workspace="true"] .agent-dual-dialog__history { flex: 1; min-height: 0; max-height: none; }
+.agent-dual-page[data-tool-workspace="true"] .agent-conversation-drawer { top: 58px; bottom: 16px; right: 16px; left: auto; width: 400px; height: auto; max-height: none; max-width: 400px; transform: none; z-index: 35; }
+/* History replaces the conversation view, without unmounting its draft/scroll/generation state. */
+.agent-dual-page[data-tool-workspace="true"][data-history-open="true"] .agent-dual-dialog { visibility: hidden; pointer-events: none; }
+.agent-dual-page[data-tool-workspace="true"] .agent-dual-page__controls { visibility: hidden; }
+.agent-dual-page[data-tool-expanded="true"] .agent-research-workspace { right: 16px; }
+.agent-dual-page[data-tool-expanded="true"] .agent-dual-dialog { visibility: hidden; }
+.agent-dual-page[data-tool-expanded="true"] .agent-conversation-drawer { visibility: hidden; pointer-events: none; }
+.agent-research-tool { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+/* Reader toolbars have their own z-index; contain them below the shared outer rim. */
+.agent-research-workspace > .agent-research-tool { position: relative; z-index: 0; }
+.agent-research-tool__toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid rgba(217, 233, 253, 0.10); background: rgba(3, 8, 15, 0.05); }
+.agent-research-tool__toolbar nav { display: flex; gap: 4px; margin-right: auto; padding: 3px; border: 1px solid rgba(217, 233, 253, 0.08); border-radius: 12px; }
+.agent-research-tool__toolbar button,
+.agent-research-tool__empty button,
+.agent-research-reader > header button,
+.agent-research-reader__metadata button,
+.agent-research-tabs button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 30px; padding: 6px 10px;
+  border: 1px solid rgba(217, 233, 253, 0.12); border-radius: 9px;
+  background: rgba(7, 16, 27, 0.12); color: rgba(223, 236, 251, 0.84); font-size: 11px;
+}
+.agent-research-tool__toolbar nav button { border-color: transparent; background: transparent; }
+.agent-research-tool__toolbar button:hover:not(:disabled),
+.agent-research-tool__toolbar button[aria-pressed="true"],
+.agent-research-tool__empty button:hover:not(:disabled),
+.agent-research-reader > header button:hover:not(:disabled),
+.agent-research-reader__metadata button:hover:not(:disabled),
+.agent-research-tabs button[aria-pressed="true"] { border-color: rgba(217, 233, 253, 0.17); background: rgba(202, 224, 251, 0.09); }
+.agent-research-tool button:focus-visible,
+.agent-research-tabs button:focus-visible,
+.agent-tool-launcher button:focus-visible,
+.agent-conversation-drawer__search:focus-within { outline: 2px solid rgba(170, 206, 247, 0.80); outline-offset: 2px; }
+.agent-research-tool__body { flex: 1; min-height: 0; overflow: auto; }
+.agent-research-tool__restore-notice { margin: 0; padding: 8px 14px; color: rgba(217, 230, 246, 0.80); font-size: 11px; line-height: 1.5; }
+.agent-research-tool__empty { max-width: 520px; padding: 32px 24px; line-height: 1.8; }
+.agent-research-tool__empty h3 { margin: 0 0 10px; color: rgba(242, 247, 254, 0.94); font-size: 16px; }
+.agent-research-tool__empty p { color: rgba(205, 220, 239, 0.80); font-size: 12px; }
+.agent-research-tool__empty button { margin-top: 12px; }
+.agent-research-tool .pipeline-birth-observer-header { padding: 12px 16px; }
+.agent-research-tool .galaxy-result-content { min-height: 360px; }
+.agent-research-tool .galaxy-result-viewport { height: min(58vh,600px); min-height: 360px; }
+.agent-research-reader { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.agent-research-reader > header { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 14px; border-bottom: 1px solid rgba(217, 233, 253, 0.10); }
+.agent-research-reader__metadata { padding: 20px; overflow: auto; background: var(--sidera-dialog-glass-reading); color: rgba(230, 238, 248, 0.89); line-height: 1.8; }
+.agent-research-reader__metadata h2 { font-size: 18px; }
+.agent-research-reader__metadata p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent-research-reader__metadata button { margin: 8px 8px 8px 0; }
+.agent-research-reader .document-reader-shell[data-presentation="agent-tool"] { padding-top: 0; flex: 1; min-height: 0; }
+/* Keep the original border space and toolbar heights; fade separators before the rim. */
+.agent-research-workspace .agent-research-tool__toolbar,
+.agent-research-workspace .agent-research-reader > header,
+.agent-research-workspace .document-reader-toolbar { position: relative; border-bottom-color: transparent; }
+.agent-research-workspace .agent-research-tool__toolbar::after,
+.agent-research-workspace .agent-research-reader > header::after,
+.agent-research-workspace .document-reader-toolbar::after {
+  position: absolute;
+  right: 14px;
+  bottom: -1px;
+  left: 14px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(217, 233, 253, 0.08) 16px, rgba(217, 233, 253, 0.08) calc(100% - 16px), transparent);
+  content: "";
+  pointer-events: none;
+}
+@media (max-width: 1279px) {
+  .agent-research-tabs { position: absolute; top: 42px; left: 16px; z-index: 40; display: flex; gap: 8px; }
+  .agent-research-tabs button { padding: 7px 14px; }
+  .agent-research-workspace { inset: 84px 12px 12px; }
+  .agent-dual-page[data-tool-expanded="true"] .agent-research-workspace { right: 12px; }
+  .agent-dual-page[data-tool-workspace="true"] .agent-dual-dialog { inset: 84px 12px 12px; width: auto; max-width: none; }
+  .agent-dual-page[data-tool-workspace="true"][data-tool-view="tool"] .agent-dual-dialog { visibility: hidden; }
+  .agent-dual-page[data-tool-workspace="true"][data-tool-view="tool"] .agent-conversation-drawer { visibility: hidden; pointer-events: none; }
+  .agent-dual-page[data-tool-workspace="true"] .agent-conversation-drawer { inset: 84px 12px 12px; width: auto; max-width: none; }
+  .agent-research-tool .galaxy-result-content.has-focus { grid-template-columns: minmax(0,1fr); }
+  .agent-research-tool .galaxy-result-papers { max-height: 360px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-dual-page[data-tool-workspace="true"] .agent-dual-dialog { transition: none; }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .agent-tool-launcher__menu,
+  .agent-research-workspace { background: rgba(7, 10, 14, 0.96); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .agent-tool-launcher__menu::before,
+  .agent-research-workspace::before { display: none; }
+  .agent-research-workspace .agent-research-tool__toolbar,
+  .agent-research-workspace .agent-research-reader > header,
+  .agent-research-workspace .document-reader-toolbar { border-bottom-color: rgba(217, 233, 253, 0.24); }
+  .agent-research-workspace .agent-research-tool__toolbar::after,
+  .agent-research-workspace .agent-research-reader > header::after,
+  .agent-research-workspace .document-reader-toolbar::after { display: none; }
+}
+@media (forced-colors: active) {
+  .agent-tool-launcher__menu,
+  .agent-research-workspace,
+  .agent-tool-launcher__menu button,
+  .agent-research-tool__toolbar,
+  .agent-research-tool__toolbar nav,
+  .agent-research-tool__toolbar button,
+  .agent-research-tool__empty button,
+  .agent-research-reader > header button,
+  .agent-research-reader__metadata,
+  .agent-research-reader__metadata button,
+  .agent-research-tabs button { border-color: CanvasText; background: Canvas; color: CanvasText; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .agent-tool-launcher__menu :is(svg, strong, small, span),
+  .agent-research-tool__empty :is(h3, p) { color: CanvasText; }
+  .agent-tool-launcher__menu::before,
+  .agent-research-workspace::before { display: none; }
+  .agent-research-workspace .agent-research-tool__toolbar,
+  .agent-research-workspace .agent-research-reader > header,
+  .agent-research-workspace .document-reader-toolbar { border-bottom-color: CanvasText; }
+  .agent-research-workspace .agent-research-tool__toolbar::after,
+  .agent-research-workspace .agent-research-reader > header::after,
+  .agent-research-workspace .document-reader-toolbar::after { display: none; }
+  .agent-tool-launcher button:focus-visible,
+  .agent-research-tool button:focus-visible,
+  .agent-research-tabs button:focus-visible { outline-color: Highlight; }
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .agent-tool-launcher__menu,
+  .agent-research-workspace { background: rgb(8, 11, 16); }
+  .agent-tool-launcher__menu::before,
+  .agent-research-workspace::before { display: none; }
+}

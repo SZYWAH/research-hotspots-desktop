@@ -7,7 +7,7 @@ export const SIDERA_DIRECT_CAROUSEL_LIMIT = 6;
 export const SIDERA_RESOLVED_ENTITY_LIMIT = 32;
 
 export type SideraAnswerEntityReference = {
-  kind: "paper" | "hotspot" | "document-anchor";
+  kind: "paper" | "hotspot" | "document-anchor" | "institution-abstract";
   entityId: string;
   citationIndex?: number;
   mentionOrder: number;
@@ -17,6 +17,7 @@ export type SideraAnswerEntityReference = {
   documentVersionId?: string;
   pageIndex?: number;
   anchor?: import("./documentReaderContract").DocumentEvidenceAnchor;
+  institutionEvidence?: import("./agentInstitution.ts").InstitutionAbstractEvidence;
 };
 
 export type SideraAssistantMessage = {
@@ -35,6 +36,8 @@ export type SideraConversationTurn = {
   id: string;
   submittedAtMs: number;
   userText: string;
+  /** Ephemeral display only: v1 conversation storage is unchanged. */
+  researchScopeLabel?: string;
   assistant: SideraAssistantMessage;
 };
 
@@ -201,7 +204,7 @@ export function normalizeSideraReferences(
       seen.add(key);
       return true;
     })
-    .slice(0, SIDERA_RESOLVED_ENTITY_LIMIT)
+    .filter((reference, index) => reference.kind === "institution-abstract" || index < SIDERA_RESOLVED_ENTITY_LIMIT)
     .map((reference, mentionOrder) => ({
       ...reference,
       entityId: reference.entityId.trim(),
@@ -214,7 +217,7 @@ export function isSideraMessageFocusReady(message: SideraAssistantMessage) {
   return (
     message.status === "complete"
     && normalizeSideraReferences(message.entityRefs)
-      .some((reference) => reference.kind !== "document-anchor")
+      .some((reference) => reference.kind === "paper" || reference.kind === "hotspot")
   );
 }
 

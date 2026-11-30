@@ -106,7 +106,8 @@ export type BundledPdfJsModule = {
     url: string;
     withCredentials: boolean;
     disableAutoFetch?: boolean;
-  }) => { promise: Promise<PdfJsDocument>; destroy?: () => void };
+    stopAtErrors?: boolean;
+  }) => { promise: Promise<PdfJsDocument>; destroy?: () => void | Promise<void> };
   TextLayer?: new (input: {
     textContentSource: PdfJsTextContent;
     container: HTMLElement;
@@ -156,6 +157,52 @@ export type DocumentPdfParseTransport = {
 
 const DOCUMENT_READER_MAX_BYTES = 50 * 1024 * 1024;
 const DOCUMENT_READER_MAX_PAGES = 300;
+
+export type StagedPdfValidation = { pageCount: number; firstPageText: string };
+
+/** Read-only structure check using the already bundled worker. No canvas,
+ * database text submission, OCR or index is created for a staged download. */
+export async function validateStagedPdfWithBundledPdfJs(pdfjs: BundledPdfJsModule, contentUri: string,
+  byteSize: number, signal?: AbortSignal, timeoutMs = 30_000): Promise<StagedPdfValidation> {
+  if (!Number.isSafeInteger(byteSize) || byteSize <= 0 || byteSize > DOCUMENT_READER_MAX_BYTES)
+    throw new Error("SIDERA_DOCUMENT_SOURCE_SIZE_LIMIT_EXCEEDED");
+  if (signal?.aborted) throw new DOMException("已取消文件核对", "AbortError");
+  const task = pdfjs.getDocument({ url: pdfJsResourceUri(contentUri), withCredentials: false, disableAutoFetch: true, stopAtErrors: true });
+  let document: PdfJsDocument | undefined;
+  let expired = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let rejectFence!: (reason: Error) => void;
+  const fence = new Promise<never>((_, reject) => { rejectFence = reject; });
+  const abort = () => { expired = true; rejectFence(new DOMException("已取消文件核对", "AbortError")); };
+  signal?.addEventListener("abort", abort, { once: true });
+  timer = setTimeout(() => { expired = true; rejectFence(new Error("SIDERA_DOCUMENT_PDF_VALIDATION_TIMEOUT")); }, timeoutMs);
+  const parse = async () => {
+    document = await task.promise;
+    if (expired || signal?.aborted) throw new DOMException("已取消文件核对", "AbortError");
+    if (!Number.isInteger(document.numPages) || document.numPages < 1 || document.numPages > DOCUMENT_READER_MAX_PAGES)
+      throw new Error("SIDERA_DOCUMENT_READER_PAGE_LIMIT_EXCEEDED");
+    let firstPageText = "";
+    for (let number = 1; number <= document.numPages; number++) {
+      if (expired || signal?.aborted) throw new DOMException("已取消文件核对", "AbortError");
+      const page = await document.getPage(number);
+      try {
+        if (number === 1) {
+          const content = await page.getTextContent();
+          firstPageText = content.items.map((item) => item.str ?? "").join(" ").slice(0, 16_000);
+        }
+      } finally { page.cleanup?.(); }
+    }
+    return { pageCount: document.numPages, firstPageText };
+  };
+  try { return await Promise.race([parse(), fence]); }
+  finally {
+    expired = true;
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+    // Do not wait indefinitely for a damaged worker to acknowledge teardown.
+    try { void Promise.resolve(task.destroy ? task.destroy() : document?.destroy()).catch(() => undefined); } catch { /* already destroyed */ }
+  }
+}
 
 function pdfJsResourceUri(contentUri: string) {
   const parsed = new URL(contentUri);
@@ -221,7 +268,7 @@ function viewportRectangle(
   };
 }
 
-function highlightFillStyle(token: DocumentPdfHighlight["colorToken"]) {
+export function highlightFillStyle(token: DocumentPdfHighlight["colorToken"]) {
   if (token === "yellow") return "rgba(245, 194, 66, 0.28)";
   if (token === "green") return "rgba(82, 196, 132, 0.25)";
   if (token === "rose") return "rgba(235, 104, 139, 0.25)";
@@ -240,6 +287,7 @@ export async function parseWithBundledPdfJs(input: {
   transport: DocumentPdfParseTransport;
   signal?: AbortSignal;
   onProgress?: (snapshot: DocumentParseSnapshot) => void;
+  cancelOnAbort?: boolean;
 }) {
   const { pdfjs, manifest, parserVersion, transport, signal, onProgress } = input;
   const resourceUri = pdfJsResourceUri(manifest.contentUri);
@@ -258,12 +306,19 @@ export async function parseWithBundledPdfJs(input: {
     withCredentials: false,
     disableAutoFetch: true,
   });
-  const abortLoading = () => loading.destroy?.();
+  let loadingCleanup: Promise<void> | undefined;
+  const abortLoading = () => {
+    loadingCleanup ??= Promise.resolve(loading.destroy?.()).catch(() => undefined);
+  };
   signal?.addEventListener("abort", abortLoading, { once: true });
-  const document = await loading.promise.finally(() => {
+  const document = await loading.promise.catch(async (error) => {
+    await loadingCleanup;
+    throw error;
+  }).finally(() => {
     signal?.removeEventListener("abort", abortLoading);
   });
   if (signal?.aborted) {
+    await loadingCleanup;
     await document.destroy();
     throw new DOMException("Aborted", "AbortError");
   }
@@ -272,6 +327,11 @@ export async function parseWithBundledPdfJs(input: {
     throw new Error("SIDERA_DOCUMENT_PARSE_PAGE_LIMIT_EXCEEDED");
   }
 
+  // Abort the extraction document, not the independent visible reader session.
+  let documentCleanup: Promise<void> | undefined;
+  const destroyDocument = () => documentCleanup ??= document.destroy();
+  const abortDocument = () => { void destroyDocument().catch(() => undefined); };
+  signal?.addEventListener("abort", abortDocument, { once: true });
   let started: DocumentParseSnapshot;
   try {
     started = await transport.start({
@@ -281,11 +341,13 @@ export async function parseWithBundledPdfJs(input: {
       pageCount: document.numPages,
     });
   } catch (error) {
-    await document.destroy();
+    signal?.removeEventListener("abort", abortDocument);
+    await destroyDocument();
     throw error;
   }
   if (!started.runId) {
-    await document.destroy();
+    signal?.removeEventListener("abort", abortDocument);
+    await destroyDocument();
     throw new Error("SIDERA_DOCUMENT_PARSE_RUN_ID_MISSING");
   }
   const fence: ParseFence = {
@@ -293,9 +355,10 @@ export async function parseWithBundledPdfJs(input: {
     documentSha256: activeVersion.sha256,
     parserVersion,
   };
-  onProgress?.(started);
-
   try {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    onProgress?.(started);
+    if (started.state === "ready" || started.state === "needs-ocr") return started;
     const resumePageIndex = Math.min(document.numPages, Math.max(0, started.pagesProcessed));
     for (let pageIndex = resumePageIndex; pageIndex < document.numPages; pageIndex += 1) {
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -337,6 +400,7 @@ export async function parseWithBundledPdfJs(input: {
       }
 
       const pageManifest = manifest.pages.find((candidate) => candidate.pageNumber === pageIndex + 1);
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
       await transport.submitPage({
         ...fence,
         pageIndex,
@@ -354,13 +418,14 @@ export async function parseWithBundledPdfJs(input: {
       });
       page.cleanup?.();
     }
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     const finalized = await transport.finalize(fence);
     onProgress?.(finalized);
     return finalized;
   } catch (error) {
     const isHandoffAbort = signal?.aborted
       || (error instanceof DOMException && error.name === "AbortError");
-    if (!isHandoffAbort) {
+    if (!isHandoffAbort || input.cancelOnAbort) {
       try {
         const cancelled = await transport.cancel(fence);
         onProgress?.(cancelled);
@@ -370,7 +435,8 @@ export async function parseWithBundledPdfJs(input: {
     }
     throw error;
   } finally {
-    await document.destroy();
+    signal?.removeEventListener("abort", abortDocument);
+    await destroyDocument();
   }
 }
 

@@ -1,0 +1,18 @@
+/* Functional content only: inherit the accepted workspace shell and glass design. */
+.agent-project-evidence { display: flex; flex-direction: column; height: 100%; min-height: 0; color: inherit; font-size: 12px; line-height: 1.6; }
+.agent-project-evidence > header { flex: 0 0 auto; padding: 12px 16px; border-bottom: 1px solid rgba(217, 233, 253, 0.10); }
+.agent-project-evidence h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.agent-project-evidence p { margin: 5px 0; overflow-wrap: anywhere; }
+.agent-project-evidence__controls, .agent-project-evidence__actions, .agent-project-evidence > footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.agent-project-evidence__controls input { flex: 1; min-width: 100px; padding: 6px 9px; border: 1px solid rgba(217, 233, 253, 0.14); border-radius: 8px; background: transparent; color: inherit; font: inherit; }
+.agent-project-evidence button { min-height: 28px; padding: 4px 8px; border: 1px solid rgba(217, 233, 253, 0.14); border-radius: 7px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.agent-project-evidence button:disabled { opacity: 0.45; cursor: default; }
+.agent-project-evidence button:focus-visible, .agent-project-evidence input:focus-visible { outline: 2px solid #9dbedf; outline-offset: 2px; }
+.agent-project-evidence__list { flex: 1; min-height: 0; overflow: auto; padding: 0 16px; }
+.agent-project-evidence__list article { padding: 12px 0; border-bottom: 1px solid rgba(217, 233, 253, 0.10); }
+.agent-project-evidence__list h3 { margin: 0; font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.agent-project-evidence__source, .agent-project-evidence__note { color: #98a8b8; font-size: 11px; }
+.agent-project-evidence blockquote { margin: 8px 0; padding-left: 10px; border-left: 2px solid rgba(175, 205, 235, 0.25); white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent-project-evidence > footer { flex: 0 0 auto; padding: 10px 16px; border-top: 1px solid rgba(217, 233, 253, 0.10); }
+.agent-project-evidence > footer span { margin-right: auto; }
+.agent-project-evidence [role="alert"] { color: #dfb7b4; }

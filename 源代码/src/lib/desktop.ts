@@ -693,6 +693,7 @@ export type LibrarySchemaContractStatus =
   | "unknown-invalid-v14";
 
 export type LibrarySetupState = {
+  devAcceptance?: { root: string; libraries: [string, string]; projectIds: [string, string] };
   configured: boolean;
   databaseDir?: string;
   databasePath?: string;
@@ -893,9 +894,30 @@ export async function attachInstitutionDownloadToPaper(input: {
   paperId: string;
   downloadId: string;
   versionKind?: SideraDocumentVersionKind;
+  sourceRecordId?: string;
+  validationId?: string;
 }) {
   if (!isDesktopRuntime()) throw new Error("机构全文关联仅在桌面应用中可用。");
   return invoke<SideraPaperDocumentSnapshot>("sidera_document_attach_institution_download", { input });
+}
+
+export type PreparedInstitutionDocument = {
+  validationId: string; contentUri: string; sha256: string; byteSize: number;
+};
+
+export async function checkSingleFullTextLibrary(databaseDir: string) {
+  if (!isDesktopRuntime()) throw new Error("单篇全文闭环仅在隔离开发版中可用。");
+  return invoke<void>("sidera_single_full_text_check_library", { databaseDir });
+}
+
+export async function prepareInstitutionDownload(input: {
+  databaseDir: string; projectId: string; paperId: string; sourceRecordId: string; downloadId: string; validationId: string;
+}) {
+  return invoke<PreparedInstitutionDocument>("sidera_document_prepare_institution_download", { input });
+}
+
+export async function cancelInstitutionDownloadPreparation(validationId: string) {
+  return invoke<void>("sidera_document_cancel_institution_preparation", { input: { validationId } });
 }
 
 export async function openInstitutionPaperSource(input: {
@@ -1532,6 +1554,9 @@ export async function createImportReviewBatch(input: { databaseDir?: string; pro
 export async function createImportReviewBatchFromSearch(input: {
   databaseDir?: string;
   projectId?: string;
+  requireIsolatedLibrary?: boolean;
+  owner?: import("./agentInstitution").InstitutionConversationScope;
+  evidenceId?: string;
   searchId: string;
   generation: number;
   connectorVersion: string;
@@ -1586,6 +1611,7 @@ export async function prepareImportReviewCommit(input: {
 export async function executeImportReviewCommit(input: {
   databaseDir?: string;
   projectId?: string;
+  requireIsolatedLibrary?: boolean;
   batchId: string;
   previewId: string;
   previewHash: string;

@@ -146,12 +146,14 @@ check(
   "Agent controls and workbench surfaces use the shared transparent 38px title-bar contract.",
 );
 check(
-  "Agent navigation shares the uninterrupted starfield surface",
+  "Agent navigation isolates answer text without changing title-bar or workspace geometry",
   cssSource.includes(".agent-navigation-scrim")
     && /\.agent-navigation-scrim\s*\{[\s\S]*?background:\s*transparent;[\s\S]*?backdrop-filter:\s*none;/m.test(cssSource)
     && /\.agent-navigation-drawer\s*\{[\s\S]*?border-right:\s*0;[\s\S]*?background:\s*transparent;[\s\S]*?box-shadow:\s*none;/m.test(cssSource)
+    && /\.app-shell\[data-shell-scene="agent"\] \.agent-navigation-scrim\s*\{[^}]*background:\s*rgba\(0, 0, 0, 0\.18\)/m.test(cssSource)
+    && /\.app-shell\[data-shell-scene="agent"\] \.agent-navigation-drawer\.sidebar-surface\s*\{[^}]*background:\s*#000000;[^}]*backdrop-filter:\s*none;/m.test(cssSource)
     && /\.sidera-titlebar--transparent\s*\{[\s\S]*?background:\s*transparent;/m.test(cssSource),
-  "The Agent title bar, click-catcher, and navigation drawer do not split, blur, or dim the starfield.",
+  "Only the Agent overlay gains opaque text isolation and a mild click-catcher scrim; the transparent title bar and existing reserve/overlay layout stay unchanged.",
 );
 
 const failures = checks.filter((item) => !item.pass);

@@ -13,6 +13,7 @@ const demoFull = json("src-tauri/tauri.demo-full.conf.json");
 const lite = json("src-tauri/tauri.lite.conf.json");
 const installSmoke = text("scripts/windows_install_smoke.ps1");
 const releaseSource = text("scripts/windows_release.mjs");
+const liteOnly = process.env.SIDERA_RELEASE_MODE === "lite";
 const demoStageDir = join(ROOT, "release-assets", "demo-staging", "default-library");
 const demoSourceDir = join(ROOT, "release-assets", "demo-source", "default-library");
 const seedDir = process.env.SIDERA_RELEASE_MODE === "demo-full"
@@ -162,8 +163,18 @@ if (existsSync(fullInstaller) || existsSync(liteInstaller)) {
     assert(sums.includes(`${sha256(file)}  ${name}`), `checksum entry missing for ${name}`);
   }
   const metadata = JSON.parse(readFileSync(join(outputDir, "BUILD_METADATA.json"), "utf8"));
-  assert(metadata.appVersion === version && metadata.defaultLibrarySchema === 13, "build metadata version/schema mismatch");
-  assert(metadata.defaultSnapshotId === manifest.snapshotId, "build metadata snapshot mismatch");
+  assert(metadata.appVersion === version && metadata.sourceDirty === false, "build metadata version/source mismatch");
+  if (liteOnly) {
+    assert(!existsSync(fullInstaller) && existsSync(liteInstaller), "Lite release must contain only its Lite installer");
+    assert(metadata.defaultLibrarySchema === null && metadata.defaultSnapshotId === null && metadata.defaultLibrarySha256 === null, "Lite metadata advertises a bundled library");
+    assert(metadata.ocrModelId === null && metadata.ocrManifestSha256 === null && metadata.fullResources?.length === 0, "Lite metadata advertises Full resources");
+    assert(!existsSync(join(outputDir, "default-library-manifest.json")) && !existsSync(join(outputDir, "ocr-model-manifest.json")), "Lite release contains Full manifests");
+    assert(metadata.installerFile === liteInstaller.split(/[\\/]/).at(-1)
+      && metadata.installerBytes === statSync(liteInstaller).size
+      && metadata.installerSha256 === sha256(liteInstaller), "Lite installer metadata does not match the artifact");
+  } else {
+    assert(metadata.defaultLibrarySchema === 13 && metadata.defaultSnapshotId === manifest.snapshotId, "build metadata snapshot/schema mismatch");
+  }
   assert(metadata.semanticModelId === manifest.embeddingModelId && metadata.semanticModelRevision === manifest.embeddingModelRevision, "build metadata semantic model mismatch");
   if (existsSync(fullInstaller) && !existsSync(liteInstaller)) {
     const packagedManifest = JSON.parse(readFileSync(join(outputDir, "default-library-manifest.json"), "utf8"));

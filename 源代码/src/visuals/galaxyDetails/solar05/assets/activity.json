@@ -1,0 +1,182 @@
+{
+  "schema": "solar03-activity-v1",
+  "seed": 42,
+  "coordinateSystem": "Blender Z-up",
+  "regions": [
+    {
+      "id": "AR01",
+      "center": [
+        0.28553593158721924,
+        -0.36711764335632324,
+        -0.18355882167816162
+      ],
+      "footpoints": [
+        [
+          0.3480820059776306,
+          -0.32708224654197693,
+          -0.1478380560874939
+        ],
+        [
+          0.2152337282896042,
+          -0.3971809446811676,
+          -0.21429353952407837
+        ]
+      ],
+      "strength": 1.0,
+      "radius": 0.3,
+      "prominenceHeight": 0.16,
+      "axis": [
+        0.8088061809539795,
+        0.4267745018005371,
+        0.40459388494491577
+      ]
+    },
+    {
+      "id": "AR02",
+      "center": [
+        -0.30747002363204956,
+        -0.34846603870391846,
+        0.18448202311992645
+      ],
+      "footpoints": [
+        [
+          -0.26458901166915894,
+          -0.3986932337284088,
+          0.14503920078277588
+        ],
+        [
+          -0.3430734872817993,
+          -0.28999093174934387,
+          0.21955832839012146
+        ]
+      ],
+      "strength": 0.92,
+      "radius": 0.28,
+      "prominenceHeight": 0.13,
+      "axis": [
+        0.5116595029830933,
+        -0.708656907081604,
+        -0.4858083426952362
+      ]
+    },
+    {
+      "id": "AR03",
+      "center": [
+        -0.1684572696685791,
+        -0.4062792658805847,
+        -0.2378220111131668
+      ],
+      "footpoints": [
+        [
+          -0.1386917233467102,
+          -0.4384866952896118,
+          -0.19619892537593842
+        ],
+        [
+          -0.19575944542884827,
+          -0.36813074350357056,
+          -0.2759673595428467
+        ]
+      ],
+      "strength": 0.48,
+      "radius": 0.22,
+      "prominenceHeight": 0.085,
+      "axis": [
+        0.47278690338134766,
+        -0.5828754305839539,
+        0.6608547568321228
+      ]
+    },
+    {
+      "id": "AR04",
+      "center": [
+        0.45200178027153015,
+        0.1746370494365692,
+        0.12327320873737335
+      ],
+      "footpoints": [
+        [
+          0.42879718542099,
+          0.23586110770702362,
+          0.10248185694217682
+        ],
+        [
+          0.46667420864105225,
+          0.11011646687984467,
+          0.14173759520053864
+        ]
+      ],
+      "strength": 0.65,
+      "radius": 0.25,
+      "prominenceHeight": 0.11,
+      "axis": [
+        -0.27633941173553467,
+        0.9173945188522339,
+        -0.2863978147506714
+      ]
+    }
+  ],
+  "surfaceMetadata": {
+    "schema": "solar03-offline-surface-v1",
+    "generatorSha256": "4ea7b3f5c1c18d1dbb21b22f4689ddf75bd6a8710ced996e003ceb7e09111fee",
+    "seed": 42,
+    "blender": "5.2.1 LTS",
+    "coordinateSystem": "Blender Z-up; center origin; radius 0.5",
+    "uv": "u=atan2(y,x)/tau modulo1; v=acos(-z/r)/pi; PNG top row north",
+    "resolution": [
+      4096,
+      2048
+    ],
+    "surface-fields.png": {
+      "R": "macroscopic thermal field with dark flanks",
+      "G": "already formed dipole-aligned continuous local fibrils",
+      "B": "low contrast grain"
+    },
+    "activity-fields.png": {
+      "R": "compact irregular paired-footpoint hot cores plus 0.08-weight connecting spine",
+      "G": "dark flanks",
+      "B": "regional envelope"
+    },
+    "dependency": "Blender bundled NumPy; no extra installation",
+    "metrics": {
+      "surfaceRanges8bit": [
+        [
+          31,
+          155
+        ],
+        [
+          6,
+          250
+        ],
+        [
+          113,
+          142
+        ]
+      ],
+      "activityRanges8bit": [
+        [
+          0,
+          250
+        ],
+        [
+          0,
+          189
+        ],
+        [
+          0,
+          255
+        ]
+      ]
+    },
+    "files": {
+      "surface-fields.png": {
+        "sha256": "76566f3ba027cee64e77dbfe2625126abff8cd2c7ce3bae3b1a2bfc3ef3eb3a8",
+        "bytes": 19808971
+      },
+      "activity-fields.png": {
+        "sha256": "d6d4307f2ea88123b158d0fcedffec8556104da5f63196d6480da776f9cd021b",
+        "bytes": 1166360
+      }
+    }
+  }
+}

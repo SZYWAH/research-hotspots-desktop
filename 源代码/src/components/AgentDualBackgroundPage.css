@@ -8,6 +8,15 @@
   --sidera-glass-edge-bright: var(--sidera-optical-glass-edge-bright, rgba(255, 255, 255, 0.26));
   --sidera-glass-fill: var(--sidera-optical-glass-fill, rgba(7, 11, 17, 0.34));
   --sidera-glass-smoke: var(--sidera-optical-glass-smoke, rgba(3, 7, 12, 0.58));
+  /* Clear body, not frosted acrylic: keep fine stars perceptible underneath. */
+  --sidera-dialog-glass-blur: 1.25px;
+  --sidera-dialog-glass-saturation: 105%;
+  --sidera-dialog-glass-fill: rgba(22, 36, 51, 0.08);
+  --sidera-dialog-glass-reading: rgba(3, 8, 15, 0.12);
+  /* Sibling panels share the accepted clear-dialog material, not the titlebar. */
+  --sidera-panel-glass-sheen: linear-gradient(154deg, rgba(224, 240, 255, 0.025), transparent 28% 76%, rgba(209, 230, 255, 0.012));
+  --sidera-panel-glass-shadow: 0 18px 44px rgba(0, 0, 0, 0.16), 0 3px 12px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.09), inset 1px 0 0 rgba(232, 245, 255, 0.04), inset 0 -1px 0 rgba(202, 226, 253, 0.025);
+  --sidera-panel-glass-rim: linear-gradient(128deg, rgba(249, 253, 255, 0.30), rgba(219, 240, 255, 0.07) 24%, rgba(231, 243, 255, 0.015) 49%, rgba(223, 239, 255, 0.04) 73%, rgba(225, 243, 255, 0.16));
   --sidera-active-dialog-width: var(--sidera-glass-dialog-width);
   position: relative;
   width: 100%;
@@ -399,6 +408,10 @@
 }
 
 .agent-conversation-drawer {
+  --sidera-glass-blur: var(--sidera-dialog-glass-blur);
+  --sidera-glass-saturation: var(--sidera-dialog-glass-saturation);
+  --sidera-glass-fill: var(--sidera-dialog-glass-fill);
+  --sidera-glass-smoke: var(--sidera-dialog-glass-reading);
   position: absolute;
   top: 50%;
   left: 50%;
@@ -411,18 +424,15 @@
   padding: 16px;
   overflow: hidden;
   visibility: hidden;
-  border: 1px solid var(--sidera-glass-edge);
-  border-top-color: var(--sidera-glass-edge-bright);
-  border-left-color: rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(215, 234, 253, 0.16);
+  border-top-color: rgba(243, 250, 255, 0.26);
+  border-left-color: rgba(222, 239, 255, 0.18);
   border-radius: 24px;
   background:
-    linear-gradient(146deg, rgba(255, 255, 255, 0.045), transparent 26%),
+    var(--sidera-panel-glass-sheen),
     var(--sidera-glass-fill);
-  box-shadow:
-    0 26px 76px rgba(0, 0, 0, 0.46),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12),
-    inset 1px 0 0 rgba(255, 255, 255, 0.06),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.24);
+  box-shadow: var(--sidera-panel-glass-shadow);
+  -webkit-backdrop-filter: blur(var(--sidera-glass-blur)) saturate(var(--sidera-glass-saturation));
   backdrop-filter: blur(var(--sidera-glass-blur)) saturate(var(--sidera-glass-saturation));
   opacity: 0;
   pointer-events: none;
@@ -481,7 +491,14 @@
   color: rgba(226, 236, 247, 0.62);
 }
 
-.agent-conversation-drawer__header > button {
+.agent-conversation-drawer__header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-conversation-drawer__header > button,
+.agent-conversation-drawer__header-actions > button {
   display: grid;
   width: 29px;
   height: 29px;
@@ -497,8 +514,8 @@
   padding: 0 10px;
   border: 1px solid rgba(237, 244, 253, 0.08);
   border-radius: 11px;
-  background: rgba(0, 2, 6, 0.40);
-  color: rgba(204, 219, 236, 0.38);
+  background: var(--sidera-glass-smoke);
+  color: rgba(204, 219, 236, 0.64);
 }
 
 .agent-conversation-drawer__search input {
@@ -516,7 +533,7 @@
   gap: 4px;
   padding: 3px;
   border-radius: 10px;
-  background: rgba(0, 2, 5, 0.35);
+  background: rgba(3, 8, 15, 0.06);
 }
 
 .agent-conversation-drawer__tabs button {
@@ -536,7 +553,7 @@
   display: grid;
   align-content: start;
   gap: 7px;
-  min-height: 150px;
+  min-height: 64px;
   overflow: auto;
   scrollbar-width: thin;
 }
@@ -576,15 +593,15 @@
 .agent-conversation-item__open strong {
   overflow: hidden;
   color: rgba(241, 247, 253, 0.80);
-  font-size: 10px;
+  font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .agent-conversation-item__open span,
 .agent-conversation-item__open small {
-  color: rgba(194, 210, 228, 0.38);
-  font-size: 8px;
+  color: rgba(194, 210, 228, 0.62);
+  font-size: 10px;
 }
 
 .agent-conversation-item__open small {
@@ -607,12 +624,22 @@
 }
 
 .agent-conversation-item__actions button:hover,
-.agent-conversation-drawer__header > button:hover {
+.agent-conversation-drawer__header > button:hover,
+.agent-conversation-drawer__header-actions > button:hover {
   background: rgba(226, 239, 253, 0.09);
   color: rgba(250, 252, 255, 0.9);
 }
 
+.agent-conversation-drawer button:focus-visible {
+  outline: 2px solid rgba(170, 206, 247, 0.80);
+  outline-offset: 2px;
+}
+
 .agent-dual-dialog {
+  --sidera-glass-blur: var(--sidera-dialog-glass-blur);
+  --sidera-glass-saturation: var(--sidera-dialog-glass-saturation);
+  --sidera-glass-fill: var(--sidera-dialog-glass-fill);
+  --sidera-glass-smoke: var(--sidera-dialog-glass-reading);
   position: absolute;
   top: 50%;
   left: 50%;
@@ -621,19 +648,20 @@
   max-width: calc(100% - 64px);
   min-height: 182px;
   padding: 18px;
-  border: 1px solid var(--sidera-glass-edge);
-  border-top-color: var(--sidera-glass-edge-bright);
-  border-left-color: rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(215, 234, 253, 0.16);
+  border-top-color: rgba(243, 250, 255, 0.26);
+  border-left-color: rgba(222, 239, 255, 0.18);
   border-radius: 26px;
   background:
-    linear-gradient(146deg, rgba(255, 255, 255, 0.048), transparent 27%),
+    linear-gradient(154deg, rgba(224, 240, 255, 0.025), transparent 28% 76%, rgba(209, 230, 255, 0.012)),
     var(--sidera-glass-fill);
   box-shadow:
-    0 28px 82px rgba(0, 0, 0, 0.47),
-    0 7px 22px rgba(0, 0, 0, 0.28),
-    inset 0 1px 0 rgba(255, 255, 255, 0.13),
-    inset 1px 0 0 rgba(255, 255, 255, 0.065),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.25);
+    0 18px 44px rgba(0, 0, 0, 0.16),
+    0 3px 12px rgba(0, 0, 0, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    inset 1px 0 0 rgba(232, 245, 255, 0.04),
+    inset 0 -1px 0 rgba(202, 226, 253, 0.025);
+  -webkit-backdrop-filter: blur(var(--sidera-glass-blur)) saturate(var(--sidera-glass-saturation));
   backdrop-filter: blur(var(--sidera-glass-blur)) saturate(var(--sidera-glass-saturation));
   transform: translate(-50%, -50%);
   transition:
@@ -659,6 +687,52 @@
   pointer-events: none;
 }
 
+/* Clear sibling shells must not gain a grey backplate. */
+.agent-conversation-drawer::before {
+  background: linear-gradient(140deg, rgba(229, 244, 255, 0.02), transparent 24% 78%, rgba(220, 238, 255, 0.01));
+}
+
+.agent-dual-dialog::before {
+  background: linear-gradient(140deg, rgba(229, 244, 255, 0.02), transparent 24% 78%, rgba(220, 238, 255, 0.01));
+}
+
+/* A static bevel, not an animated filter or a second backdrop capture. */
+@supports ((mask-composite: exclude) or (-webkit-mask-composite: xor)) {
+  .agent-conversation-drawer::after {
+    position: absolute;
+    inset: -1px;
+    padding: 1px;
+    border-radius: inherit;
+    background: var(--sidera-panel-glass-rim);
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    content: "";
+    pointer-events: none;
+  }
+  .agent-dual-dialog::after {
+    position: absolute;
+    inset: -1px;
+    padding: 1px;
+    border-radius: inherit;
+    background: linear-gradient(
+      128deg,
+      rgba(249, 253, 255, 0.30),
+      rgba(219, 240, 255, 0.07) 24%,
+      rgba(231, 243, 255, 0.015) 49%,
+      rgba(223, 239, 255, 0.04) 73%,
+      rgba(225, 243, 255, 0.16)
+    );
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    content: "";
+    pointer-events: none;
+  }
+}
+
 .agent-dual-dialog--history-open {
   transform: translate(
     calc(-50% + (var(--sidera-glass-history-width) + var(--sidera-glass-gap)) / 2),
@@ -672,9 +746,9 @@
   min-height: 0;
   padding: 0;
   border-radius: 15px;
-  background: rgba(5, 9, 14, 0.32);
+  background: var(--sidera-glass-fill);
   box-shadow:
-    0 12px 40px rgba(0, 0, 0, 0.30),
+    0 12px 32px rgba(0, 0, 0, 0.16),
     inset 0 1px 0 rgba(255, 255, 255, 0.09);
   transform: translate(-50%, -100%);
 }
@@ -780,7 +854,7 @@
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: rgba(223, 232, 244, 0.44);
+  color: rgba(223, 232, 244, 0.64);
 }
 
 .agent-dual-dialog__collapse:hover,
@@ -804,7 +878,7 @@
 }
 
 .agent-dual-dialog__header small {
-  color: rgba(205, 216, 230, 0.38);
+  color: rgba(219, 230, 242, 0.60);
   font-size: 9px;
   letter-spacing: 0.12em;
   text-transform: uppercase;
@@ -827,15 +901,17 @@
   overflow: auto;
   margin: 12px 0 10px;
   padding: 15px 14px 13px;
-  border: 1px solid rgba(235, 243, 252, 0.065);
+  border: 1px solid transparent;
   border-radius: 18px;
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.018), transparent 18%),
-    var(--sidera-glass-smoke);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.035),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.18);
+  background: var(--sidera-glass-smoke);
+  box-shadow: none;
   scrollbar-width: none;
+}
+
+.agent-dual-dialog__history[data-empty="true"] {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
 }
 
 .agent-dual-dialog__history p {
@@ -856,7 +932,8 @@
 .agent-dual-dialog__history .agent-dual-dialog__empty {
   align-self: center;
   margin: auto;
-  color: rgba(218, 228, 239, 0.42);
+  color: rgba(229, 239, 250, 0.64);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
 }
 
 .sidera-conversation-turn {
@@ -901,21 +978,29 @@
   display: block;
   min-height: 42px;
   padding: 0 6px 0 10px;
-  border: 1px solid rgba(235, 242, 250, 0.095);
+  border: 1px solid rgba(228, 242, 255, 0.16);
   border-radius: 15px;
   background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.035), transparent 52%),
-    rgba(2, 6, 11, 0.38);
+    linear-gradient(180deg, rgba(234, 246, 255, 0.02), transparent 62%),
+    rgba(4, 10, 18, 0.08);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.055),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.24),
-    0 8px 24px rgba(0, 0, 0, 0.12);
-  backdrop-filter: blur(12px) saturate(110%);
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.09);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.agent-dual-dialog__composer:focus-within {
+  border-color: rgba(208, 231, 255, 0.32);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 0 0 2px rgba(166, 204, 245, 0.065);
 }
 
 .agent-dual-dialog__composer-track {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 32px;
+  display: flex;
+  flex-wrap: nowrap;
   gap: 8px;
   align-items: center;
   width: 100%;
@@ -929,14 +1014,21 @@
   height: auto;
   min-height: 42px;
   max-height: 100px;
-  overflow: hidden;
+  overflow: visible;
   border: 0;
   border-radius: inherit;
   background: transparent;
 }
 
-.agent-dual-dialog--collapsed .agent-dual-dialog__composer-track {
-  grid-template-columns: 30px 30px minmax(0, 1fr) 32px;
+.agent-dual-dialog__composer-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-dual-dialog__composer-actions:empty {
+  display: none;
 }
 
 .agent-dual-dialog__restore {
@@ -951,6 +1043,8 @@
 }
 
 .agent-dual-dialog__composer-track textarea {
+  flex: 1 1 0;
+  min-width: 0;
   width: 100%;
   height: 20px;
   min-height: 20px;
@@ -970,13 +1064,17 @@
 }
 
 .agent-dual-dialog__composer-track textarea::placeholder {
-  color: rgba(209, 220, 233, 0.28);
+  color: rgba(219, 231, 244, 0.54);
 }
 
-.agent-dual-dialog__composer-track > button {
+.agent-dual-dialog__composer-track > button,
+.agent-dual-dialog__composer-actions > button,
+.agent-dual-dialog__composer-actions > .agent-tool-launcher > button {
   display: grid;
+  flex: 0 0 30px;
   width: 30px;
   height: 30px;
+  box-sizing: border-box;
   align-self: center;
   place-items: center;
   border: 1px solid rgba(235, 243, 252, 0.12);
@@ -985,12 +1083,16 @@
   color: rgba(244, 248, 252, 0.74);
 }
 
-.agent-dual-dialog__composer-track > button:hover:not(:disabled) {
+.agent-dual-dialog__composer-track > button:hover:not(:disabled),
+.agent-dual-dialog__composer-actions > button:hover:not(:disabled),
+.agent-dual-dialog__composer-actions > .agent-tool-launcher > button:hover:not(:disabled) {
   background: rgba(236, 242, 250, 0.14);
   color: #fff;
 }
 
-.agent-dual-dialog__composer-track > button:disabled {
+.agent-dual-dialog__composer-track > button:disabled,
+.agent-dual-dialog__composer-actions > button:disabled,
+.agent-dual-dialog__composer-actions > .agent-tool-launcher > button:disabled {
   opacity: 0.24;
 }
 
@@ -999,14 +1101,14 @@
   align-items: center;
   justify-content: space-between;
   padding: 9px 2px 0;
-  color: rgba(203, 214, 228, 0.27);
+  color: rgba(214, 226, 240, 0.48);
   font-size: 9px;
 }
 
 .agent-dual-dialog footer kbd {
   border: 0;
   background: transparent;
-  color: rgba(203, 214, 228, 0.30);
+  color: rgba(214, 226, 240, 0.52);
   font: inherit;
   letter-spacing: 0.08em;
 }
@@ -1115,9 +1217,9 @@
   border-color: rgba(242, 247, 255, 0.07);
   border-top-color: rgba(255, 255, 255, 0.12);
   border-radius: 15px;
-  background: rgba(5, 9, 14, 0.30);
+  background: var(--sidera-glass-fill);
   box-shadow:
-    0 12px 40px rgba(0, 0, 0, 0.30),
+    0 12px 32px rgba(0, 0, 0, 0.16),
     inset 0 1px 0 rgba(255, 255, 255, 0.09);
   backdrop-filter: blur(var(--sidera-glass-blur)) saturate(var(--sidera-glass-saturation));
   transform: translate(-50%, -100%);
@@ -1155,7 +1257,8 @@
 }
 
 .sidera-answer__markdown {
-  color: rgba(230, 236, 244, 0.76);
+  color: rgba(238, 244, 252, 0.90);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.38);
   font-size: 12.5px;
   line-height: 1.72;
   overflow-wrap: anywhere;
@@ -1603,9 +1706,9 @@
   border-color: rgba(242, 247, 255, 0.07);
   border-top-color: rgba(255, 255, 255, 0.12);
   border-radius: var(--agent-return-dialog-radius, 15px);
-  background: rgba(5, 9, 14, 0.30);
+  background: var(--sidera-glass-fill);
   box-shadow:
-    0 12px 40px rgba(0, 0, 0, 0.30),
+    0 12px 32px rgba(0, 0, 0, 0.16),
     inset 0 1px 0 rgba(255, 255, 255, 0.09);
   backdrop-filter: blur(var(--sidera-glass-blur)) saturate(var(--sidera-glass-saturation));
   transform: translate(-50%, var(--agent-return-dialog-translate-y, -100%));
@@ -1747,6 +1850,7 @@
   .agent-dual-dialog__reading-shell,
   .agent-dual-dialog__approval-shell,
   .agent-dual-dialog__footer-shell,
+  .agent-dual-dialog__composer,
   .agent-dual-dialog > *,
   .agent-conversation-drawer > *,
   .sidera-evidence-card {
@@ -1756,34 +1860,85 @@
 }
 
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
-  .agent-dual-dialog,
+  .agent-conversation-drawer::before,
+  .agent-conversation-drawer::after {
+    display: none;
+  }
+
+  .agent-dual-page .agent-dual-dialog,
   .agent-conversation-drawer {
     background: rgba(7, 10, 14, 0.96);
+    -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
 
-  .agent-dual-dialog__history {
+  .agent-dual-page .agent-dual-dialog__history {
     background: rgba(2, 4, 7, 0.96);
+  }
+
+  .agent-dual-page .agent-dual-dialog__composer {
+    background: rgb(7, 12, 19);
+  }
+
+  .agent-dual-dialog::before,
+  .agent-dual-dialog::after {
+    display: none;
   }
 }
 
 @media (forced-colors: active) {
-  .agent-dual-dialog,
+  .agent-conversation-drawer::before,
+  .agent-conversation-drawer::after {
+    display: none;
+  }
+
+  .agent-conversation-drawer :is(input, button, strong, small, span) {
+    color: CanvasText;
+  }
+
+  .agent-conversation-drawer :is(input, button):focus-visible {
+    outline: 2px solid Highlight;
+  }
+
+  .agent-dual-page .agent-dual-dialog,
   .agent-conversation-drawer,
-  .agent-dual-dialog__history,
+  .agent-dual-page .agent-dual-dialog__history,
+  .agent-dual-page .agent-dual-dialog__composer,
   .sidera-answer,
   .sidera-tool-approval {
     border: 1px solid CanvasText;
     background: Canvas;
     color: CanvasText;
+    -webkit-backdrop-filter: none;
     backdrop-filter: none;
     box-shadow: none;
+  }
+
+  .agent-dual-dialog::before,
+  .agent-dual-dialog::after {
+    display: none;
+  }
+
+  .agent-dual-dialog :is(strong, small, p, span, textarea, button, kbd),
+  .agent-dual-dialog__composer-track textarea::placeholder {
+    color: CanvasText;
+    text-shadow: none;
   }
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .agent-dual-dialog,
+  .agent-conversation-drawer::before,
+  .agent-conversation-drawer::after {
+    display: none;
+  }
+
+  .agent-dual-page .agent-dual-dialog,
   .agent-conversation-drawer {
     background: rgb(8, 11, 16);
+  }
+
+  .agent-dual-dialog::before,
+  .agent-dual-dialog::after {
+    display: none;
   }
 }

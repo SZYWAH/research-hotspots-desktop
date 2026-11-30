@@ -1,0 +1,30 @@
+.birth-art-review { min-height:100vh; padding:22px; background:#03050c; color:#e6eafa; font:13px/1.5 system-ui,sans-serif; }
+.birth-art-heading { display:flex; gap:20px; align-items:baseline; margin:0 4px 16px; }
+.birth-art-heading span,.birth-art-eyebrow { font-size:10px; letter-spacing:2px; color:#a09bbe; }
+.birth-art-heading strong { font-size:17px; font-weight:500; }
+.birth-art-heading small { color:#868da3; margin-left:auto; }
+.birth-art-stage { position:relative; height:calc(100vh - 132px); min-height:460px; overflow:hidden; border:1px solid #252437; border-radius:14px; background:#020308; }
+.birth-art-canvas { position:absolute; inset:0; }
+.birth-art-toolbar { position:absolute; top:14px; left:18px; right:18px; display:flex; gap:6px; justify-content:flex-end; align-items:center; transition:opacity .6s; z-index:3; }
+.birth-art-review:not(.toolbar-awake) .birth-art-toolbar > :not(.always-visible) { opacity:.28; }
+.birth-art-review button,.birth-art-review select { color:#d6dcf0; border:1px solid #44435e80; background:#0b101bd9; border-radius:7px; padding:7px 11px; cursor:pointer; font:inherit; }
+.birth-art-review button:hover,.birth-art-review select:hover { background:#252740; border-color:#9591b2; }
+.birth-art-review button:focus-visible,.birth-art-review select:focus-visible { outline:2px solid #9eafff; outline-offset:3px; }
+.birth-art-review button[aria-pressed=true] { background:#373051; }
+.birth-art-caption { position:absolute; left:32px; bottom:65px; pointer-events:none; z-index:2; text-shadow:0 2px 15px #000; }
+.birth-art-caption h1 { font-weight:350; font-size:clamp(23px,2.5vw,38px); letter-spacing:4px; margin:8px 0; }
+.birth-art-caption p { color:#a3adc8; margin:4px 0; }
+.birth-art-counts { font-size:12px; }
+.birth-art-counts i { display:inline-block; height:10px; border-left:1px solid #5c647e; margin:0 10px; }
+.birth-art-stages { display:flex; gap:7px; margin-top:18px; pointer-events:auto; }
+.birth-art-stages button { font-size:11px; letter-spacing:1px; padding:5px 11px; background:#090d16a0; }
+.birth-art-footer { position:absolute; bottom:0; left:0; right:0; display:flex; align-items:center; justify-content:space-between; padding:10px 20px; color:#8995ac; border-top:1px solid #30344a50; background:#030711cc; z-index:2; font-size:11px; }
+.birth-art-footer button { padding:3px 9px; }
+.birth-art-diagnostics { position:absolute; top:65px; right:14px; width:min(440px,80%); max-height:70%; overflow:auto; padding:16px; z-index:4; background:#060b15ee; font-size:10px; }
+.birth-art-error { position:absolute; top:80px; left:20px; background:#522333; padding:12px; z-index:5; }
+.birth-art-note { color:#7f8b9f; margin:12px 3px 0; font-size:11px; }
+.birth-art-review.is-expanded { position:fixed; inset:0; z-index:1000; padding:0; }
+.birth-art-review.is-expanded .birth-art-stage { height:100vh; min-height:0; border:0; border-radius:0; }
+.birth-art-review.is-expanded .birth-art-heading,.birth-art-review.is-expanded .birth-art-note { display:none; }
+@media (max-width:950px) { .birth-art-toolbar { flex-wrap:wrap; } .birth-art-heading { flex-wrap:wrap; gap:8px; } .birth-art-heading small { margin-left:0; } .birth-art-caption { left:18px; } }
+@media (prefers-reduced-motion:reduce) { .birth-art-toolbar { transition:none; } }

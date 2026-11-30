@@ -431,7 +431,7 @@ pub fn resolve_embedding_records(
         device,
         now_ms,
         &SemanticEmbeddingControl::default(),
-        |_| {},
+        |_, _| {},
     )
 }
 
@@ -442,7 +442,7 @@ pub fn resolve_embedding_records_with_progress(
     device: SemanticEmbeddingDevice,
     now_ms: i64,
     control: &SemanticEmbeddingControl,
-    mut on_progress: impl FnMut(SemanticEmbeddingProgress),
+    mut on_progress: impl FnMut(SemanticEmbeddingProgress, &[SemanticEmbeddingRecord]),
 ) -> Result<(Vec<SemanticEmbeddingRecord>, String, Option<String>), String> {
     control.wait_for_permission()?;
     let mut cached = read_cached_embeddings(conn, project_id, documents)?;
@@ -457,17 +457,22 @@ pub fn resolve_embedding_records_with_progress(
         .filter(|document| cached.contains_key(&document.paper_id))
         .map(|document| document.paper_id.clone())
         .collect::<Vec<_>>();
-    on_progress(SemanticEmbeddingProgress {
-        stage: "cache-check".into(),
-        processed: cached_count,
-        total: documents.len(),
-        cached: cached_count,
-        inferred: 0,
-        provider: missing.is_empty().then(|| "cache".into()),
-        fallback_reason: None,
-        paper_ids: cached_ids,
-        embedding_state: "cached".into(),
-    });
+    let mut cached_batch = cached.values().cloned().collect::<Vec<_>>();
+    cached_batch.sort_by(|left, right| left.paper_id.cmp(&right.paper_id));
+    on_progress(
+        SemanticEmbeddingProgress {
+            stage: "cache-check".into(),
+            processed: cached_count,
+            total: documents.len(),
+            cached: cached_count,
+            inferred: 0,
+            provider: missing.is_empty().then(|| "cache".into()),
+            fallback_reason: None,
+            paper_ids: cached_ids,
+            embedding_state: "cached".into(),
+        },
+        &cached_batch,
+    );
     let (provider, fallback_reason) = if missing.is_empty() {
         ("cache".to_string(), None)
     } else {
@@ -493,20 +498,23 @@ pub fn resolve_embedding_records_with_progress(
                     write_cached_embeddings(&tx, project_id, &records, now_ms)?;
                     tx.commit().map_err(|error| error.to_string())?;
                     inferred += records.len();
+                    on_progress(
+                        SemanticEmbeddingProgress {
+                            stage: "embedding".into(),
+                            processed: cached_count + inferred,
+                            total: documents.len(),
+                            cached: cached_count,
+                            inferred,
+                            provider: Some(provider.clone()),
+                            fallback_reason: fallback_reason.clone(),
+                            paper_ids,
+                            embedding_state: "inferred".into(),
+                        },
+                        &records,
+                    );
                     for record in records {
                         cached.insert(record.paper_id.clone(), record);
                     }
-                    on_progress(SemanticEmbeddingProgress {
-                        stage: "embedding".into(),
-                        processed: cached_count + inferred,
-                        total: documents.len(),
-                        cached: cached_count,
-                        inferred,
-                        provider: Some(provider.clone()),
-                        fallback_reason: fallback_reason.clone(),
-                        paper_ids,
-                        embedding_state: "inferred".into(),
-                    });
                 }
                 (provider, fallback_reason)
             }
@@ -520,20 +528,23 @@ pub fn resolve_embedding_records_with_progress(
                     .map(|record| record.paper_id.clone())
                     .collect::<Vec<_>>();
                 write_cached_embeddings_autocommit(conn, project_id, &records, now_ms)?;
+                on_progress(
+                    SemanticEmbeddingProgress {
+                        stage: "embedding".into(),
+                        processed: documents.len(),
+                        total: documents.len(),
+                        cached: cached_count,
+                        inferred: missing.len(),
+                        provider: Some("test-fixture".into()),
+                        fallback_reason: Some(error.clone()),
+                        paper_ids,
+                        embedding_state: "inferred".into(),
+                    },
+                    &records,
+                );
                 for record in records {
                     cached.insert(record.paper_id.clone(), record);
                 }
-                on_progress(SemanticEmbeddingProgress {
-                    stage: "embedding".into(),
-                    processed: documents.len(),
-                    total: documents.len(),
-                    cached: cached_count,
-                    inferred: missing.len(),
-                    provider: Some("test-fixture".into()),
-                    fallback_reason: Some(error.clone()),
-                    paper_ids,
-                    embedding_state: "inferred".into(),
-                });
                 ("test-fixture".into(), Some(error))
             }
             Err(error) => return Err(error),

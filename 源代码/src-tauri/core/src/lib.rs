@@ -18,11 +18,14 @@ pub mod institution_browser;
 pub mod institution_connection;
 pub mod institution_probe;
 pub mod institution_search;
+pub mod institution_agent;
 pub mod modeling_preview;
+pub mod paper_lookup;
 pub mod pi_protocol;
 pub mod research_search;
 pub mod semantic_layout;
 pub mod whu_structured_discovery;
+pub mod whu_record_navigation;
 
 use std::collections::HashSet;
 use std::fs;

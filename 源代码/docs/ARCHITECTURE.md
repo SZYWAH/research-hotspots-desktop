@@ -1,5 +1,13 @@
 # 科研 Agent 架构
 
+## 2026-10-16 会话导航与任务运行分离
+
+同一库／项目内的会话切换只选择视图，不取消运行任务。`PiConversationRuntimes` 以工作区与会话为键固定运行所有权，当前 React 状态只是所选会话的投影；事件携带会话、库、项目和工作进程 epoch，先校验归属，再推进各自的事件游标、回合与保存队列。后台 A 的完成、错误、批准等待和统计不覆盖 B。草稿保存在会话键下，范围与工具浏览记录分别恢复，不自动发送。
+
+后端 `SideraPiSessionPool` 持有每会话独立的 `SideraPiRuntimeState`，只在发送时启动工作进程，保留活动与启动后待提交任务；其他空闲工作进程可回收。各工作者共用 RAG 运行资源，不为每个会话重复加载向量模型。提交和清理可附冻结的库／项目／process epoch，旧清理不能杀掉后来启动的同名会话。批准按 approval ID 路由，明确停止按 session/message ID 路由；全池停止只保留给库／项目／配置隔离重置。
+
+会话列表与打开操作不再执行 `mark_interrupted`。崩溃中断恢复改为显式启动命令，并与会话启动／提交共用运行池锁确认空闲。后台 turn upsert 不写 active-conversation 或 last-opened，且冲突 turn ID 必须属于原会话。无需新增数据库列、模型工具或依赖，不承诺跨重启后台执行；机构浏览器的共享串行能力没有被改为并行认证。[原实现记录](./evidence/sidera-agent-background-conversations-repair-2026-10-16.json)与[63 项无 Tauri 局部执行／应用类型检查](./evidence/sidera-agent-background-conversations-local-verification-retry-2026-10-16.json)分开保存，后者不能代替真实 Tauri 适配器编译、Pi 会话或原生验收。
+
 ## beta.4 Agent 背景库身份与代次
 
 Agent 背景的运行时所有权为 `normalize(databaseDir) + projectId + epoch`。`databaseDir` 只为身份比较进行大小写、斜杠和尾部分隔符规范化，不改写持久设置。设置事务完成校验、准备、持久化和数据刷新后才推进 epoch；推进会清除上一库产生的静态缺源锁存并重挂载背景。首帧和初始化错误回调捕获创建时 epoch，只有等于根组件当前 epoch 才能改变启动或静态降级状态。该层不读取视觉正文、不改 V20、不运行分析，也不改变对外 IPC。

@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
+use crate::whu_record_navigation::validate_whu_record_reading_url;
 
 use crate::institution_connection::SideraInstitutionActiveConnection;
 use crate::institution_probe::validate_whu_database_sso_url;
@@ -788,7 +789,6 @@ pub fn validate_academic_adapter_records(
             return Err("SIDERA_INSTITUTION_RESULT_FALSE_POSITIVE");
         };
         if is_catalog_title_noise(&title)
-            || !is_whu_catalog_result_url(&record.detail_url)
             || !matches!(
                 record.record_kind,
                 SideraInstitutionRecordKind::JournalArticle
@@ -1020,12 +1020,14 @@ pub fn normalize_academic_adapter_records(
                     | SideraInstitutionRecordKind::ConferencePaper
                     | SideraInstitutionRecordKind::Thesis
             )
-            || !is_whu_catalog_result_url(&record.detail_url)
         {
             continue;
         }
-        let detail_url = record.detail_url.trim().to_string();
-        let canonical_url = canonical_navigation_url(&detail_url);
+        // Reading navigation is optional; a verified paper must not disappear
+        // because its official record page cannot be located.
+        let canonical_url = validate_whu_record_reading_url(&record.detail_url)
+            .ok().map(|target| target.url);
+        let detail_url = canonical_url.clone().unwrap_or_default();
         let doi = normalize_doi(record.doi.as_deref());
         let authors = record
             .authors
@@ -1108,8 +1110,9 @@ pub fn normalize_academic_adapter_records(
                     SideraInstitutionFullTextRoute::Doi => {
                         doi.as_ref().map(|value| format!("https://doi.org/{value}"))
                     }
-                    SideraInstitutionFullTextRoute::ProviderRecord
-                    | SideraInstitutionFullTextRoute::BrowserFallback => canonical_url.clone(),
+                    // A human-readable record page is not a full-text route.
+                    // Keep explicit full-text/DOI behavior, but do not create
+                    // a new full-text locator from reading navigation alone.
                     _ => None,
                 });
         let full_text_locator = resolved_full_text_url
@@ -1167,13 +1170,13 @@ pub fn normalize_academic_adapter_records(
                 record.full_text_status
             },
             full_text_route,
-            detail_locator: id,
+            detail_locator: if canonical_url.is_some() { id } else { String::new() },
             full_text_locator,
             provenance: SideraInstitutionSearchProvenance {
                 institution_id: "whu".to_string(),
                 adapter_id: WHU_ACADEMIC_DISCOVERY_ADAPTER_ID.to_string(),
                 source_buckets: vec![bucket.clone()],
-                source_host: detail_url_host(&detail_url),
+                source_host: detail_url_host(&record.detail_url),
                 extracted_at_ms,
             },
             canonical_locator: canonical_url,
@@ -1417,6 +1420,47 @@ fn fill_missing<T>(target: &mut Option<T>, candidate: Option<T>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whu_record_navigation_missing_or_rejected_link_keeps_legacy_abstract_and_identity() {
+        let mut record = SideraInstitutionAdapterRecord {
+            title: "Navigation identity fixture".into(), authors: Some("Fixture Author".into()), year: Some(2023),
+            doi: Some("10.0000/legacy-navigation".into()), abstract_snippet: Some("Verified abstract".into()),
+            record_kind: SideraInstitutionRecordKind::JournalArticle,
+            provider_record_id: Some("provider-fixture-1".into()), ..Default::default()
+        };
+        assert!(validate_academic_adapter_records(std::slice::from_ref(&record)).is_ok());
+        let missing = normalize_academic_adapter_records("Fixture", vec![record.clone()], 1);
+        assert_eq!(missing.items.len(), 1);
+        assert!(missing.items[0].detail_locator.is_empty());
+        assert!(missing.detail_urls.is_empty());
+        record.detail_url = format!("https://{}/primo-explore/fulldisplay?docid=record-1&context=L&vid=fixture-view", crate::whu_record_navigation::WHU_PRIMO_HOST);
+        let located = normalize_academic_adapter_records("Fixture", vec![record.clone()], 1);
+        assert_eq!(located.items[0].id, missing.items[0].id);
+        assert_eq!(located.items[0].abstract_snippet, missing.items[0].abstract_snippet);
+        assert_eq!(located.items[0].provider_record_id, missing.items[0].provider_record_id);
+        assert_eq!(located.detail_urls.len(), 1);
+        record.detail_url = format!("https://{}/primo_library/libweb/webservices/rest/primo-explore/v1/pnxs/record-1", crate::whu_record_navigation::WHU_PRIMO_HOST);
+        let rejected = normalize_academic_adapter_records("Fixture", vec![record], 1);
+        assert_eq!(rejected.items[0].id, missing.items[0].id);
+        assert!(rejected.items[0].detail_locator.is_empty());
+        assert!(rejected.detail_urls.is_empty());
+
+        let navigation_only = SideraInstitutionAdapterRecord {
+            title: "Navigation without full text".into(),
+            authors: Some("Fixture Author".into()), year: Some(2023),
+            provider_record_id: Some("provider-navigation-only".into()),
+            record_kind: SideraInstitutionRecordKind::JournalArticle,
+            detail_url: format!("https://{}/primo-explore/fulldisplay?docid=record-2&context=L&vid=fixture-view", crate::whu_record_navigation::WHU_PRIMO_HOST),
+            ..Default::default()
+        };
+        let navigation_only = normalize_academic_adapter_records("Fixture", vec![navigation_only], 1);
+        assert_eq!(navigation_only.items.len(), 1);
+        assert!(!navigation_only.items[0].detail_locator.is_empty());
+        assert!(navigation_only.items[0].full_text_locator.is_none());
+        assert!(navigation_only.full_text_urls.is_empty());
+        assert_eq!(navigation_only.items[0].full_text_status, SideraInstitutionFullTextStatus::Unknown);
+    }
 
     #[test]
     fn institution_restore_lifecycle_rejects_epoch_and_generation_drift() {
@@ -1971,7 +2015,11 @@ mod tests {
             record.provider_record_id = provider_record_id.map(str::to_string);
             let normalized = normalize_academic_adapter_records("来源", vec![record], 1);
             assert_eq!(normalized.items[0].full_text_route, expected);
-            assert!(normalized.items[0].full_text_locator.is_some());
+            assert_eq!(
+                normalized.items[0].full_text_locator.is_some(),
+                full_text_url.is_some() || doi.is_some(),
+                "record navigation alone must not become a full-text entry"
+            );
         }
 
         assert_eq!(

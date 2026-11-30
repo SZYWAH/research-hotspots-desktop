@@ -1,0 +1,33 @@
+{
+  "info": { "total": 7, "first": 1, "last": 3 },
+  "docs": [
+    {
+      "_id": "local-display-1", "context": "L",
+      "@id": "https://whu-primo.hosted.exlibrisgroup.com.cn/primo_library/libweb/webservices/rest/primo-explore/v1/pnxs/L/local-1",
+      "permalink": "https://whu-primo.hosted.exlibrisgroup.com.cn/primo-explore/fulldisplay?docid=local-display-1&context=L&vid=fixture-view",
+      "pnx": {
+        "display": { "title": ["Navigation fixture article"], "type": ["article"], "creator": ["Fixture Author"], "source": ["Fixture Local"], "description": ["Deidentified abstract retained independently of record navigation."] },
+        "control": { "recordid": ["local-1"], "sourcerecordid": ["provider-local-1"] },
+        "addata": { "doi": ["10.0000/navigation-fixture-a"], "date": ["2023"], "jtitle": ["Fixture Journal"] }
+      }
+    },
+    {
+      "_id": "pc-1", "context": "PC",
+      "@id": "https://whu-primo.hosted.exlibrisgroup.com.cn/primo_library/libweb/webservices/rest/primo-explore/v1/pnxs/PC/pc-1",
+      "pnx": {
+        "display": { "title": ["Navigation fixture article (central record)"], "type": ["article"], "creator": ["Fixture Author"], "source": ["Fixture Central"], "description": ["Deidentified abstract retained independently of record navigation."] },
+        "control": { "recordid": ["pc-1"], "sourcerecordid": ["provider-central-1"] },
+        "addata": { "doi": ["10.0000/navigation-fixture-a"], "date": ["2023"], "jtitle": ["Fixture Journal"] }
+      }
+    },
+    {
+      "_id": "pc-2", "context": "PC",
+      "@id": "https://whu-primo.hosted.exlibrisgroup.com.cn/primo_library/libweb/webservices/rest/primo-explore/v1/pnxs/PC/pc-2",
+      "pnx": {
+        "display": { "title": ["Another navigation fixture article"], "type": ["article"], "creator": ["Other Fixture Author"], "source": ["Fixture Central"], "description": ["This valid abstract has no trustworthy reading locator."] },
+        "control": { "recordid": ["pc-2"], "sourcerecordid": ["provider-central-2"] },
+        "addata": { "doi": ["10.0000/navigation-fixture-b"], "date": ["2024"], "jtitle": ["Fixture Journal"] }
+      }
+    }
+  ]
+}

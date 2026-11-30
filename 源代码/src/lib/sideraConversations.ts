@@ -82,6 +82,11 @@ export async function openRecentSideraConversation(input: Scope) {
   return invoke<SideraConversationSnapshot | null>("sidera_conversation_open_recent", { input });
 }
 
+export async function recoverInterruptedSideraConversationTurns(input: Scope) {
+  requireDesktop();
+  await invoke("sidera_conversation_recover_interrupted", { input });
+}
+
 export async function createSideraConversation(
   input: Scope & { conversationId?: string; provider: string; model: string },
 ) {

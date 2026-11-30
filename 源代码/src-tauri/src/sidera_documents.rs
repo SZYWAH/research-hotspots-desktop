@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use research_hotspots_core::document_derived::{
     cancel_document_parse, document_parse_snapshot, document_reader_state, finalize_document_parse,
@@ -11,11 +11,13 @@ use research_hotspots_core::document_derived::{
     SideraDocumentPageText, SideraDocumentParsePageInput, SideraDocumentParseRunQuery,
     SideraDocumentParseSnapshot, SideraDocumentParseStartInput, SideraDocumentReaderManifest,
     SideraDocumentReaderQuery, SideraDocumentReaderState, SideraDocumentReaderStateInput,
-    SideraDocumentSearchInput, SideraDocumentTextSpanInput,
+    SideraDocumentSearchInput, SideraDocumentTextSpanInput, SideraDocumentResourceDescriptor,
 };
 use research_hotspots_core::document_evidence::{
     create_document_annotation, delete_document_annotation, delete_document_saved_evidence,
     document_source_preference, list_document_annotations, list_document_saved_evidence,
+    get_project_saved_evidence, query_project_saved_evidence, SideraProjectEvidenceCursor,
+    SideraProjectEvidenceQuery, SideraProjectEvidencePage, SideraProjectEvidenceDetail,
     save_document_annotation, save_document_saved_evidence, save_document_source_preference,
     update_document_annotation, SideraDocumentAnnotation, SideraDocumentAnnotationSaveInput,
     SideraDocumentAnnotationUpdateInput, SideraDocumentEvidenceQuery, SideraDocumentSavedEvidence,
@@ -34,13 +36,14 @@ use research_hotspots_core::document_index::{
 };
 use research_hotspots_core::document_ocr::document_page_text_for_source;
 use research_hotspots_core::document_store::{
-    ingest_document, paper_document_snapshot, record_acquisition_failure,
+    ingest_document, ingest_document_verified, validate_staged_pdf,
+    paper_document_snapshot, record_acquisition_failure, resolve_exact_source_record_match,
     resolve_document_version_path, resolve_paper_source_route, resolve_source_record_match,
     SideraAcquisitionKind, SideraDocumentFailureInput, SideraDocumentIngestInput,
     SideraDocumentVersionKind, SideraDocumentVersionQuery, SideraPaperDocumentQuery,
     SideraPaperDocumentSnapshot, SideraPaperSourceRouteQuery, SideraSourceRecordMatchInput,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
@@ -219,6 +222,165 @@ pub(crate) struct InstitutionPaperDocumentInput {
     paper_id: String,
     download_id: String,
     version_kind: Option<SideraDocumentVersionKind>,
+    source_record_id: Option<String>,
+    validation_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PrepareInstitutionDocumentInput {
+    database_dir: Option<String>,
+    project_id: String,
+    paper_id: String,
+    source_record_id: String,
+    download_id: String,
+    validation_id: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PreparedInstitutionDocument {
+    validation_id: String,
+    content_uri: String,
+    sha256: String,
+    byte_size: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct InstitutionDocumentCancelInput { validation_id: String }
+
+struct InstitutionDocumentTicket {
+    library_directory: PathBuf,
+    project_id: String,
+    paper_id: String,
+    source_record_id: String,
+    download_id: String,
+    sha256: String,
+    created: Instant,
+    cancelled: Mutex<bool>,
+    // Set after host file/hash preflight. The UI additionally validates the PDF
+    // structure with the bundled parser before enabling explicit confirmation.
+    ready: Mutex<bool>,
+    result: Mutex<Option<Result<SideraPaperDocumentSnapshot, String>>>,
+    attaching: Mutex<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct SideraDocumentAcquisitionRuntimeState {
+    tickets: Mutex<HashMap<String, Arc<InstitutionDocumentTicket>>>,
+    cancellations: Mutex<HashMap<String, Instant>>,
+    work: Arc<Mutex<()>>,
+}
+
+fn valid_validation_id(id: &str) -> bool {
+    (16..=128).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+pub(crate) fn require_single_acquisition_library(app: &AppHandle, database_dir: Option<String>) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    {
+        let isolated = super::resolve_isolated_debug_database_dir()?
+            .ok_or_else(|| "SIDERA_SINGLE_FULL_TEXT_ISOLATED_LIBRARY_REQUIRED".to_string())?;
+        let resolved = super::resolve_database_dir(app, database_dir)?;
+        if resolved.canonicalize().ok().as_ref() == Some(&isolated) { return Ok(()); }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (app, database_dir);
+    Err("SIDERA_SINGLE_FULL_TEXT_ISOLATED_LIBRARY_REQUIRED".to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn sidera_single_full_text_check_library(app: AppHandle, database_dir: Option<String>) -> Result<(), String> {
+    require_single_acquisition_library(&app, database_dir)
+}
+
+#[tauri::command]
+pub(crate) async fn sidera_document_cancel_institution_preparation(
+    state: State<'_, SideraDocumentAcquisitionRuntimeState>,
+    resources: State<'_, SideraDocumentResourceRegistry>,
+    input: InstitutionDocumentCancelInput,
+) -> Result<(), String> {
+    if !valid_validation_id(&input.validation_id) { return Err("SIDERA_DOCUMENT_VALIDATION_ID_INVALID".to_string()); }
+    let mut cancellations = state.cancellations.lock().map_err(|_| "SIDERA_DOCUMENT_ACQUISITION_STATE_FAILED".to_string())?;
+    cancellations.retain(|_, at| at.elapsed() < Duration::from_secs(600));
+    if cancellations.len() >= 32 && !cancellations.contains_key(&input.validation_id) {
+        if let Some(oldest) = cancellations.iter().min_by_key(|(_, at)| **at).map(|(id, _)| id.clone()) { cancellations.remove(&oldest); }
+    }
+    cancellations.insert(input.validation_id.clone(), Instant::now());
+    // Keep lock ordering (cancellations -> tickets) identical to preparation.
+    if let Some(ticket) = state.tickets.lock().map_err(|_| "SIDERA_DOCUMENT_ACQUISITION_STATE_FAILED".to_string())?.get(&input.validation_id) {
+        *ticket.cancelled.lock().unwrap_or_else(|error| error.into_inner()) = true;
+    }
+    resources.unregister(&input.validation_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn sidera_document_prepare_institution_download(
+    app: AppHandle,
+    browser: State<'_, SideraInstitutionBrowserRuntimeState>,
+    state: State<'_, SideraDocumentAcquisitionRuntimeState>,
+    resources: State<'_, SideraDocumentResourceRegistry>,
+    input: PrepareInstitutionDocumentInput,
+) -> Result<PreparedInstitutionDocument, String> {
+    require_single_acquisition_library(&app, input.database_dir.clone())?;
+    if !valid_validation_id(&input.validation_id) { return Err("SIDERA_DOCUMENT_VALIDATION_ID_INVALID".to_string()); }
+    let (library_directory, library_database) = resolve_library_paths(&app, input.database_dir.clone())?;
+    let record = completed_institution_download(&app, browser.inner(), &input.download_id)?;
+    if record.provenance.institution_id.as_deref() != Some("whu") {
+        return Err("SIDERA_DOCUMENT_DOWNLOAD_SOURCE_MISMATCH".to_string());
+    }
+    resolve_exact_source_record_match(SideraSourceRecordMatchInput {
+        library_database, project_id: input.project_id.clone(), paper_id: input.paper_id.clone(),
+        search_candidate_id: record.provenance.result_id.clone(), provider_record_id: None,
+        canonical_locator: None, source_database: None,
+    }, &input.source_record_id)?;
+    let sha256 = record.sha256.clone().filter(|hash| hash.len() == 64)
+        .ok_or_else(|| "SIDERA_DOCUMENT_DOWNLOAD_HASH_MISSING".to_string())?;
+    let byte_size = record.size_bytes.ok_or_else(|| "SIDERA_DOCUMENT_SOURCE_EMPTY".to_string())?;
+    let ticket = Arc::new(InstitutionDocumentTicket {
+        library_directory, project_id: input.project_id, paper_id: input.paper_id,
+        source_record_id: input.source_record_id, download_id: input.download_id,
+        sha256: sha256.clone(), created: Instant::now(), cancelled: Mutex::new(false),
+        ready: Mutex::new(false), result: Mutex::new(None), attaching: Mutex::new(false),
+    });
+    {
+        let cancellations = state.cancellations.lock().map_err(|_| "SIDERA_DOCUMENT_ACQUISITION_STATE_FAILED".to_string())?;
+        if cancellations.contains_key(&input.validation_id) { return Err("SIDERA_DOCUMENT_ACQUISITION_CANCELLED".to_string()); }
+        let mut tickets = state.tickets.lock().map_err(|_| "SIDERA_DOCUMENT_ACQUISITION_STATE_FAILED".to_string())?;
+        tickets.retain(|id, previous| {
+            if previous.created.elapsed() < Duration::from_secs(600)
+                && !*previous.cancelled.lock().unwrap_or_else(|error| error.into_inner()) { return true; }
+            *previous.cancelled.lock().unwrap_or_else(|error| error.into_inner()) = true;
+            resources.unregister(id);
+            false
+        });
+        if tickets.contains_key(&input.validation_id) || tickets.len() >= 16 { return Err("SIDERA_DOCUMENT_ACQUISITION_BUSY".to_string()); }
+        tickets.insert(input.validation_id.clone(), ticket.clone());
+    }
+    let path = PathBuf::from(record.file_path);
+    let worker_ticket = ticket.clone();
+    let token = input.validation_id.clone();
+    let work = state.work.clone();
+    let descriptor = tauri::async_runtime::spawn_blocking(move || {
+        let _serial = work.lock().map_err(|_| "SIDERA_DOCUMENT_ACQUISITION_STATE_FAILED".to_string())?;
+        if *worker_ticket.cancelled.lock().unwrap_or_else(|error| error.into_inner()) { return Err("SIDERA_DOCUMENT_ACQUISITION_CANCELLED".to_string()); }
+        validate_staged_pdf(&path, byte_size, &worker_ticket.sha256)?;
+        if *worker_ticket.cancelled.lock().unwrap_or_else(|error| error.into_inner()) { return Err("SIDERA_DOCUMENT_ACQUISITION_CANCELLED".to_string()); }
+        let modified_at_ns = std::fs::metadata(&path).and_then(|meta| meta.modified())
+            .map_err(|_| "SIDERA_DOCUMENT_SOURCE_METADATA_FAILED".to_string())?
+            .duration_since(UNIX_EPOCH).map_err(|_| "SIDERA_DOCUMENT_SOURCE_METADATA_FAILED".to_string())?.as_nanos().min(u64::MAX as u128) as u64;
+        Ok(SideraDocumentResourceDescriptor { token, path, mime_type: "application/pdf".to_string(),
+            byte_size, sha256: worker_ticket.sha256.clone(), modified_at_ns })
+    }).await.map_err(|_| "SIDERA_DOCUMENT_VALIDATION_TASK_FAILED".to_string())??;
+    // Hold the cancel fence while registering, so a late prepare never revives a cancelled token.
+    let cancelled = ticket.cancelled.lock().unwrap_or_else(|error| error.into_inner());
+    if *cancelled { return Err("SIDERA_DOCUMENT_ACQUISITION_CANCELLED".to_string()); }
+    resources.register(descriptor)?;
+    *ticket.ready.lock().unwrap_or_else(|error| error.into_inner()) = true;
+    Ok(PreparedInstitutionDocument { content_uri: format!("sidera-document://localhost/version/{}", input.validation_id),
+        validation_id: input.validation_id, sha256, byte_size })
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -806,6 +968,43 @@ pub(crate) async fn sidera_document_saved_evidence_list(
     )?)
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProjectEvidenceQueryInput {
+    database_dir: Option<String>,
+    project_id: String,
+    query: Option<String>,
+    paper_id: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<SideraProjectEvidenceCursor>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProjectEvidenceDetailInput {
+    database_dir: Option<String>,
+    project_id: String,
+    evidence_id: String,
+}
+
+#[tauri::command]
+pub(crate) async fn sidera_project_saved_evidence_query(app: AppHandle, input: ProjectEvidenceQueryInput)
+    -> Result<SideraProjectEvidencePage, String> {
+    let (library_directory, _) = resolve_library_paths(&app, input.database_dir)?;
+    tauri::async_runtime::spawn_blocking(move || query_project_saved_evidence(SideraProjectEvidenceQuery {
+        library_directory, project_id: input.project_id, query: input.query.unwrap_or_default(),
+        paper_id: input.paper_id, limit: input.limit.unwrap_or(30), cursor: input.cursor,
+    })).await.map_err(|_| "SIDERA_PROJECT_EVIDENCE_READ_FAILED".to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn sidera_project_saved_evidence_get(app: AppHandle, input: ProjectEvidenceDetailInput)
+    -> Result<SideraProjectEvidenceDetail, String> {
+    let (library_directory, _) = resolve_library_paths(&app, input.database_dir)?;
+    tauri::async_runtime::spawn_blocking(move || get_project_saved_evidence(library_directory, input.project_id, input.evidence_id))
+        .await.map_err(|_| "SIDERA_PROJECT_EVIDENCE_READ_FAILED".to_string())?
+}
+
 #[tauri::command]
 pub(crate) async fn sidera_document_saved_evidence_save(
     app: AppHandle,
@@ -1307,8 +1506,13 @@ pub(crate) async fn sidera_document_import_local(
 pub(crate) async fn sidera_document_attach_institution_download(
     app: AppHandle,
     browser_state: State<'_, SideraInstitutionBrowserRuntimeState>,
+    acquisition_state: State<'_, SideraDocumentAcquisitionRuntimeState>,
+    resources: State<'_, SideraDocumentResourceRegistry>,
     input: InstitutionPaperDocumentInput,
 ) -> Result<SideraPaperDocumentSnapshot, String> {
+    if input.source_record_id.is_some() || input.validation_id.is_some() {
+        return attach_verified_institution_download(&app, browser_state.inner(), acquisition_state.inner(), resources.inner(), input).await;
+    }
     let (library_directory, library_database) = resolve_library_paths(&app, input.database_dir)?;
     let record =
         match completed_institution_download(&app, browser_state.inner(), &input.download_id) {
@@ -1414,6 +1618,59 @@ pub(crate) async fn sidera_document_attach_institution_download(
         original_file_name: Some(record.file_name),
         now_ms: now_ms(),
     })
+}
+
+async fn attach_verified_institution_download(
+    app: &AppHandle,
+    browser: &SideraInstitutionBrowserRuntimeState,
+    state: &SideraDocumentAcquisitionRuntimeState,
+    resources: &SideraDocumentResourceRegistry,
+    input: InstitutionPaperDocumentInput,
+) -> Result<SideraPaperDocumentSnapshot, String> {
+    require_single_acquisition_library(app, input.database_dir.clone())?;
+    let (library_directory, library_database) = resolve_library_paths(app, input.database_dir)?;
+    let id = input.validation_id.as_deref().ok_or_else(|| "SIDERA_DOCUMENT_VALIDATION_REQUIRED".to_string())?;
+    let source_id = input.source_record_id.as_deref().ok_or_else(|| "SIDERA_DOCUMENT_SOURCE_MATCH_UNRESOLVED".to_string())?;
+    let ticket = state.tickets.lock().map_err(|_| "SIDERA_DOCUMENT_ACQUISITION_STATE_FAILED".to_string())?
+        .get(id).cloned().ok_or_else(|| "SIDERA_DOCUMENT_VALIDATION_REQUIRED".to_string())?;
+    if ticket.library_directory != library_directory || ticket.project_id != input.project_id
+        || ticket.paper_id != input.paper_id || ticket.download_id != input.download_id || ticket.source_record_id != source_id
+    { return Err("SIDERA_DOCUMENT_VALIDATION_IDENTITY_MISMATCH".to_string()); }
+    if *ticket.cancelled.lock().unwrap_or_else(|error| error.into_inner()) || ticket.created.elapsed() >= Duration::from_secs(600) {
+        return Err("SIDERA_DOCUMENT_ACQUISITION_CANCELLED".to_string());
+    }
+    if let Some(result) = ticket.result.lock().unwrap_or_else(|error| error.into_inner()).clone() { return result; }
+    if !*ticket.ready.lock().unwrap_or_else(|error| error.into_inner()) { return Err("SIDERA_DOCUMENT_VALIDATION_REQUIRED".to_string()); }
+    let record = completed_institution_download(app, browser, &input.download_id)?;
+    if record.provenance.institution_id.as_deref() != Some("whu") || record.sha256.as_deref() != Some(ticket.sha256.as_str()) {
+        return Err("SIDERA_DOCUMENT_DOWNLOAD_SOURCE_MISMATCH".to_string());
+    }
+    resolve_exact_source_record_match(SideraSourceRecordMatchInput {
+        library_database: library_database.clone(), project_id: input.project_id.clone(), paper_id: input.paper_id.clone(),
+        search_candidate_id: record.provenance.result_id.clone(), provider_record_id: None, canonical_locator: None, source_database: None,
+    }, source_id)?;
+    {
+        let mut attaching = ticket.attaching.lock().unwrap_or_else(|error| error.into_inner());
+        if *attaching { return Err("SIDERA_DOCUMENT_ACQUISITION_BUSY".to_string()); }
+        *attaching = true;
+    }
+    let source_record_id = source_id.to_string();
+    let worker_ticket = ticket.clone();
+    let work = state.work.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let _serial = work.lock().map_err(|_| "SIDERA_DOCUMENT_ACQUISITION_STATE_FAILED".to_string())?;
+        ingest_document_verified(SideraDocumentIngestInput {
+            library_database, library_directory, project_id: input.project_id, paper_id: input.paper_id,
+            source_path: PathBuf::from(record.file_path), acquisition_kind: SideraAcquisitionKind::InstitutionDownload,
+            version_kind: input.version_kind.unwrap_or(SideraDocumentVersionKind::Unknown), source_record_id: Some(source_record_id),
+            origin_label: record.provenance.result_title.or(record.provenance.source_title).or_else(|| Some(record.file_name.clone())),
+            safe_locator: Some(record.provenance.safe_source_url), authorization_state: "institution-session-user-verified-single-paper".to_string(),
+            original_file_name: Some(record.file_name), now_ms: now_ms(),
+        }, &worker_ticket.sha256, &worker_ticket.cancelled)
+    }).await.unwrap_or_else(|_| Err("SIDERA_DOCUMENT_ACQUISITION_TASK_FAILED".to_string()));
+    *ticket.result.lock().unwrap_or_else(|error| error.into_inner()) = Some(result.clone());
+    resources.unregister(id);
+    result
 }
 
 #[tauri::command]

@@ -1,5 +1,7 @@
 import {
   forwardRef,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -13,7 +15,13 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { AgentWorkspaceMemory, validateRememberedResearchScope } from "./lib/agentWorkspaceMemory";
+import { withDocumentReadingDeadline } from "./lib/documentEvidenceNavigation";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import { InstitutionRecordNavigationAction } from "./components/InstitutionRecordNavigationAction";
+import { InstitutionSinglePaperAcquisition } from "./components/InstitutionSinglePaperAcquisition";
+import { createSinglePaperAcquisition, singlePaperAcquisitionCurrent, singlePaperReviewReady,
+  singlePaperReviewCommitted, boundedAcquisitionOperation, type SinglePaperAcquisition } from "./lib/singlePaperAcquisition";
 import {
   Activity,
   AlertTriangle,
@@ -41,6 +49,8 @@ import {
   ListChecks,
   Link2,
   LocateFixed,
+  Maximize2,
+  Minimize2,
   MoreHorizontal,
   Network,
   Orbit,
@@ -52,6 +62,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  SkipForward,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -73,9 +84,19 @@ import {
   type GalaxyCameraPose,
   type GalaxySystemViewMode,
   type GalaxyContextRailMode,
+  type GalaxyBirthObserverDiagnostics,
 } from "./components/App17GalaxyCanvas";
+import { GALAXY_SHARED_CLOSEUP_ASSET_MODE, resolveGalaxyDetailedAssetMode } from "./visuals/galaxyDetails/galaxyDetailedAssets";
 import { AgentWorkspace } from "./components/AgentWorkspace";
 import { DocumentReaderShell } from "./components/DocumentReaderShell";
+import { agentResearchWorkspaceKey, isAgentResearchContextCurrent,
+  openAgentTool, openAgentPaper, focusAgentHotspot, closeAgentTools,
+  type AgentResearchContext, type AgentReaderRequest } from "./lib/agentResearchWorkspace";
+import type { InstitutionAcquisitionHandoff } from "./lib/agentInstitution";
+import { acceptAgentReadingDraft, createAgentReadingDraftIntent, readingOriginsEqual,
+  type AgentReadingDraftIntent, type AgentReadingOrigin } from "./lib/agentReadingActions";
+import { useAgentConversationTools } from "./components/useAgentConversationTools";
+const AgentResearchTools = lazy(() => import("./components/AgentResearchTools").then((module) => ({ default: module.AgentResearchTools })));
 import {
   AgentDualBackgroundPage,
   type AgentPromptSubmitEvent,
@@ -108,6 +129,7 @@ import {
   abortSideraPiTurn,
   decideSideraToolApproval,
   describeSideraPiError,
+  getSideraPiStatus,
   getSideraPiSessionStats,
   listenSideraPiEvents,
   startSideraPiSession,
@@ -117,6 +139,7 @@ import {
   type SideraSessionStats,
   type SideraToolApprovalRequest,
 } from "./lib/sideraPi";
+import { PiConversationRuntimes, type PiConversationRuntime, type PiConversationActivity } from "./lib/piConversationRuntime";
 import {
   archiveSideraConversation,
   checkSideraAgentLocalReadiness,
@@ -125,6 +148,7 @@ import {
   deleteSideraConversation,
   listSideraConversations,
   openRecentSideraConversation,
+  recoverInterruptedSideraConversationTurns,
   openSideraConversation,
   renameSideraConversation,
   restoreSideraConversation,
@@ -258,6 +282,7 @@ import {
   approveReport,
   countIndexedDbPapers,
   createProject,
+  initializeDevAcceptanceProjects,
   deleteProject,
   exportBackupData,
   forEachIndexedDbPaperBatch,
@@ -294,6 +319,8 @@ import {
 } from "./ai/deepseek";
 import { searchAcademicSources } from "./lib/searchSources";
 import { deriveAnalysisProgress } from "./lib/analysisProgress";
+import { GalaxyResultBrowser } from "./components/GalaxyResultBrowser";
+import { resolveGalaxyResultPaperIntent, shouldShowGalaxyResultBrowser, type GalaxyResultPaperIntent } from "./lib/galaxyResultPresentation";
 import { buildOfflineHotspotReport, formatHotspotEvidenceMarkdown, hotspotEvidenceToPapers } from "./lib/hotspotEvidenceReport";
 import {
   loadPersistedHotspotEvidence,
@@ -317,6 +344,7 @@ import {
   deletePapersFromLibrary,
   discardImportReviewBatch,
   executeImportReviewCommit,
+  checkSingleFullTextLibrary,
   getApp17GalaxyPayload,
   getImportReviewCommitStatus,
   getV20GalaxyPayload,
@@ -344,7 +372,6 @@ import {
   listImportReviewBatches,
   listImportReviewCommitHistory,
   loadApp17Galaxy,
-  listenSemanticModelingPreview,
   openExternalUrl,
   openPaperDocumentVersion,
   openImportReviewBatch,
@@ -391,14 +418,21 @@ import {
   type SemanticModelingStatus,
 } from "./lib/desktop";
 import { formatDateTime, nowIso } from "./lib/dates";
+import { useModelingPreviewRuntime, type UseModelingPreviewRuntimeResult } from "./lib/useModelingPreviewRuntime";
 import {
-  MODELING_PREVIEW_UI_THROTTLE_MS,
-  isTerminalModelingPreview,
-  needsModelingPreviewRecovery,
-  reduceModelingPreview,
-  selectNewerModelingPreview,
-  type SemanticModelingPreviewSnapshotV1,
-} from "./lib/modelingPreview";
+  galaxyBirthRunKey,
+  reduceGalaxyBirthVisualState,
+  type GalaxyBirthVisualStateV1,
+} from "./lib/galaxyBirthVisualState";
+import { createGalaxyBirthDevelopmentReviewFrames } from "./lib/galaxyBirthReviewFixture";
+import {
+  armGalaxyBirthAutoExpand,
+  clearArmedGalaxyBirthAutoExpand,
+  createGalaxyBirthAutoExpandState,
+  dismissGalaxyBirthAutoExpand,
+  observeGalaxyBirthRun,
+  type GalaxyBirthAutoExpandState,
+} from "./lib/galaxyBirthAutoExpand";
 import { analyzePaperImport } from "./lib/importers";
 import { auditReport, buildReportEvidenceProfile, evaluateReportQuality, reportToHtml } from "./lib/references";
 import type {
@@ -512,6 +546,7 @@ type SearchFocusIntent = {
   query: string;
   field?: string;
   paperId?: string;
+  exactResultPaper?: GalaxyResultPaperIntent;
   timestamp: number;
 };
 
@@ -727,6 +762,22 @@ type SharedInFlightRequest<T> = {
   started: boolean;
 };
 
+const EMPTY_BIRTH_OBSERVER_PAYLOAD: App17GalaxyPayload = {
+  ready: false,
+  message: "星系诞生观测站正在等待真实建模事件。",
+  source: "none",
+  mode: "nebula",
+  generatedAt: "",
+  paperCount: 0,
+  hotspotCount: 0,
+  topicCount: 0,
+  fields: [],
+  papers: [],
+  hotspots: [],
+};
+
+const BIRTH_OBSERVER_COMMAND = { kind: "fit", nonce: 0 } as const;
+
 function shareInFlight<T>(
   requests: Map<string, Promise<T>>,
   key: string,
@@ -815,6 +866,59 @@ export default function App() {
   const [piToolApproval, setPiToolApproval] = useState<SideraToolApprovalRequest | null>(null);
   const [piGenerating, setPiGenerating] = useState(false);
   const [piConversationError, setPiConversationError] = useState("");
+  const [piConversationActivities, setPiConversationActivities] = useState<Record<string, PiConversationActivity>>({});
+  const [agentToolsKey, setAgentToolsKey] = useState("");
+  const [agentResearchContext, setAgentResearchContext] = useState<AgentResearchContext | null>(null);
+  const agentWorkspaceMemoryRef = useRef(new AgentWorkspaceMemory());
+  const [agentScopeRestoreIssue, setAgentScopeRestoreIssue] = useState("");
+  const agentResearchContextRef = useRef(agentResearchContext);
+  agentResearchContextRef.current = agentResearchContext;
+  const [agentReadingDraftIntent, setAgentReadingDraftIntent] = useState<AgentReadingDraftIntent | null>(null);
+  const [institutionSourceRequestNonce, setInstitutionSourceRequestNonce] = useState(0);
+  const [institutionAcquisitionHandoff, setInstitutionAcquisitionHandoff] = useState<InstitutionAcquisitionHandoff | null>(null);
+  const institutionHandoffNonce = useRef(0);
+  const agentReadingNonceRef = useRef(0);
+  const agentReadingAcceptedNonceRef = useRef(0);
+  const agentReadingConversationRevisionRef = useRef(0);
+  const agentDatabaseDir = libraryStatus?.databaseDir.trim() || settings?.databaseDir.trim() || "";
+  const agentWorkspaceKey = agentResearchWorkspaceKey(agentDatabaseDir, activeProject?.id ?? "");
+  const { state: agentTools, update: setAgentTools, ready: agentToolsReady,
+    notice: agentToolRestoreNotice, sessionKey: agentToolSessionKey,
+    adoptInitialConversation: adoptAgentToolsForConversation } =
+    useAgentConversationTools({ workspaceKey: agentWorkspaceKey, conversationId: piActiveConversation?.id ?? null },
+      { snapshotId: v20Snapshot?.projectId === activeProject?.id ? v20Snapshot?.snapshotId : undefined,
+        hotspotIds: v20Snapshot?.projectId === activeProject?.id ? v20Snapshot?.hotspots.map((hotspot) => hotspot.id) ?? null : null });
+  const currentAgentWorkspaceKey = useRef(agentWorkspaceKey);
+  const agentWorkspaceEpoch = useRef(0);
+  if (currentAgentWorkspaceKey.current !== agentWorkspaceKey) agentWorkspaceEpoch.current += 1;
+  currentAgentWorkspaceKey.current = agentWorkspaceKey;
+  const agentToolsVisible = activeView === "agent" && agentTools.open && agentToolsKey === agentWorkspaceKey;
+  useEffect(() => {
+    agentWorkspaceMemoryRef.current.invalidateRestores();
+    setAgentScopeRestoreIssue("");
+    setAgentToolsKey(""); setAgentResearchContext(null);
+    setAgentReadingDraftIntent(null);
+    setInstitutionAcquisitionHandoff(null);
+  }, [agentWorkspaceKey]);
+  const researchConversationRef = useRef(piActiveConversation?.id);
+  useEffect(() => {
+    const previous = researchConversationRef.current;
+    researchConversationRef.current = piActiveConversation?.id;
+    if (previous !== piActiveConversation?.id) setAgentReadingDraftIntent(null);
+    if (previous !== piActiveConversation?.id) {
+      // applyPiConversationSnapshot restores this conversation's own scope.
+      // Invalidate view handoffs only; do not clear the scope after restoring it.
+      setInstitutionAcquisitionHandoff(null);
+    }
+  }, [piActiveConversation?.id, agentWorkspaceKey]);
+  const openAgentReader = (request: Omit<AgentReaderRequest, "nonce">) => {
+    setAgentToolsKey(agentWorkspaceKey);
+    setAgentTools((value) => openAgentPaper(value, request));
+  };
+  const openExistingAgentDocument = (paperId: string, versionId: string, title: string) => {
+    openAgentReader({ paperId, versionId, title });
+    setActiveView("agent");
+  };
   const [piAgentTerminalActivity, setPiAgentTerminalActivity] =
     useState<SideraAgentTerminalActivity>(null);
   const [searchFocusIntent, setSearchFocusIntent] = useState<SearchFocusIntent | null>(null);
@@ -877,14 +981,23 @@ export default function App() {
   const galaxyRequestTokensRef = useRef(new Map<string, object>());
   const refreshRequestSequenceRef = useRef(0);
   const piSessionRef = useRef<SideraPiSessionInfo | null>(null);
+  const piRuntimesRef = useRef(new PiConversationRuntimes());
+  const piPersistQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const piRuntimeResetRef = useRef<Promise<void>>(Promise.resolve());
   const piActiveConversationRef = useRef<SideraConversationSummary | null>(null);
   const piConversationTurnsRef = useRef<SideraConversationTurn[]>([]);
   const piCheckpointTimerRef = useRef(0);
   const piPendingCheckpointIdsRef = useRef(new Set<string>());
   const piConversationScopeRevisionRef = useRef(0);
+  const piConversationNavigationRequestRef = useRef(0);
+  const getAgentReadingOrigin = (): AgentReadingOrigin => ({
+    workspaceKey: currentAgentWorkspaceKey.current, workspaceEpoch: agentWorkspaceEpoch.current,
+    conversationId: piActiveConversationRef.current?.id ?? null,
+    conversationRevision: piConversationScopeRevisionRef.current + agentReadingConversationRevisionRef.current,
+  });
+  const agentReadingOrigin = getAgentReadingOrigin();
   const piActiveTurnRef = useRef<{ sessionId: string; messageId: string; revision: number } | null>(null);
-  const piTurnSettledWaitersRef = useRef(new Set<() => void>());
-  const piLastEventSequenceRef = useRef(0);
+  const piTurnSettledWaitersRef = useRef(new Map<string, Set<() => void>>());
   const piConfigKeyRef = useRef("");
   const activeViewRef = useRef(activeView);
   const piAgentActivityTimerRef = useRef(0);
@@ -910,6 +1023,27 @@ export default function App() {
   const piDatabaseDir = libraryStatus?.databaseDir.trim()
     || settings?.databaseDir.trim()
     || "";
+  const modelingPreviewRuntime = useModelingPreviewRuntime({
+    databaseDir: settings?.databaseDir,
+    projectId: activeProject?.id,
+    enabled: !galaxyVisualReview,
+  });
+  const [galaxyBirthVisualState, setGalaxyBirthVisualState] = useState<GalaxyBirthVisualStateV1 | null>(null);
+
+  useEffect(() => {
+    setGalaxyBirthVisualState((current) => reduceGalaxyBirthVisualState(current, {
+      snapshot: modelingPreviewRuntime.snapshot,
+      lastEventKind: modelingPreviewRuntime.lastEventKind,
+      recoveredFromBackend: modelingPreviewRuntime.recoveredFromBackend,
+      updateMeta: modelingPreviewRuntime.updateMeta,
+    }));
+  }, [
+    modelingPreviewRuntime.lastEventKind,
+    modelingPreviewRuntime.recoveredFromBackend,
+    modelingPreviewRuntime.scopeKey,
+    modelingPreviewRuntime.snapshot,
+    modelingPreviewRuntime.updateMeta,
+  ]);
 
   useEffect(() => {
     if (
@@ -953,6 +1087,68 @@ export default function App() {
       dismissAfterMs: options?.dismissAfterMs,
     });
   }, []);
+
+  useEffect(() => {
+    if (!agentResearchContext || isAgentResearchContextCurrent(agentResearchContext, agentWorkspaceKey, v20Snapshot?.snapshotId)) return;
+    // A workspace transition retains the old owner's memory. A changed snapshot
+    // within this workspace instead invalidates only this conversation's scope.
+    if (agentResearchContext.workspaceKey === agentWorkspaceKey) {
+      const memory = agentWorkspaceMemoryRef.current;
+      const id = piActiveConversationRef.current?.id;
+      memory.rememberScope(agentWorkspaceKey, id, agentResearchContext);
+      void memory.restoreScope(agentWorkspaceKey, id, async () => { throw new Error("SCOPE_SNAPSHOT_STALE"); })
+        .then(result => { if (result.status === "invalid" && currentAgentWorkspaceKey.current === agentWorkspaceKey
+          && piActiveConversationRef.current?.id === id && memory.blockReason(agentWorkspaceKey, id) === result.message) setAgentScopeRestoreIssue(result.message); });
+    }
+    setAgentResearchContext(null);
+    showNotice("文献库、项目或热点快照已变更，旧研究范围已清除；请重新选择。", "info");
+  }, [agentResearchContext, agentWorkspaceKey, v20Snapshot?.snapshotId, showNotice]);
+
+  const restoreAgentResearchScope = useCallback((owner: { workspaceKey: string; databaseDir: string; projectId: string; conversationId?: string }, captureIdentity = false) => {
+    const memory = agentWorkspaceMemoryRef.current;
+    const isCurrent = () => currentAgentWorkspaceKey.current === owner.workspaceKey
+      && piActiveConversationRef.current?.id === owner.conversationId;
+    const pending = memory.restoreScope(owner.workspaceKey, owner.conversationId, context =>
+      withDocumentReadingDeadline(() => validateRememberedResearchScope(context, owner.workspaceKey, owner.projectId, {
+        paperExists: async paperId => (await getPapersByIds(owner.databaseDir, owner.projectId, [paperId]))
+          .some(paper => paper.id === paperId && (!paper.projectId || paper.projectId === owner.projectId)),
+        hotspotExists: async (snapshotId, hotspotId) => {
+          const snapshot = await getV20HotspotSnapshot({ databaseDir: owner.databaseDir, projectId: owner.projectId });
+          return snapshot?.projectId === owner.projectId && snapshot.snapshotId === snapshotId
+            && snapshot.hotspots.some(hotspot => hotspot.id === hotspotId);
+        },
+        manifest: (paperId, versionId) => documentReaderComposition.service.loadManifest({
+          databaseDir: owner.databaseDir, projectId: owner.projectId, paperId, versionId }),
+        pageText: (paperId, versionId, pageIndex) => documentReaderComposition.service.loadPageText({
+          databaseDir: owner.databaseDir, projectId: owner.projectId, paperId, versionId, pageIndex }),
+      }, captureIdentity), new AbortController()));
+    if (isCurrent()) setAgentScopeRestoreIssue(memory.blockReason(owner.workspaceKey, owner.conversationId));
+    void pending.then(result => {
+      if (!isCurrent() || result.status === "superseded") return;
+      const context = result.status === "ready" ? result.context : null;
+      agentResearchContextRef.current = context;
+      setAgentResearchContext(context);
+      const entry = owner.conversationId ? piRuntimesRef.current.get(owner.workspaceKey, owner.conversationId) : undefined;
+      if (entry) entry.researchContext = context;
+      setAgentScopeRestoreIssue(result.status === "invalid" ? result.message : "");
+      if (result.status === "invalid") showNotice(result.message, "info");
+    });
+  }, [showNotice]);
+
+  const chooseAgentResearchContext = useCallback((context: AgentResearchContext | null) => {
+    const workspaceKey = currentAgentWorkspaceKey.current;
+    const conversationId = piActiveConversationRef.current?.id;
+    agentWorkspaceMemoryRef.current.rememberScope(workspaceKey, conversationId, context);
+    agentResearchContextRef.current = context;
+    setAgentResearchContext(context);
+    setAgentScopeRestoreIssue("");
+    const entry = conversationId ? piRuntimesRef.current.get(workspaceKey, conversationId) : undefined;
+    if (entry) entry.researchContext = context;
+    if (context?.kind === "document") {
+      const [databaseDir, projectId] = JSON.parse(workspaceKey) as [string, string];
+      restoreAgentResearchScope({ workspaceKey, databaseDir, projectId, conversationId }, true);
+    }
+  }, [restoreAgentResearchScope]);
 
   const clearNoticeScope = useCallback<AppNoticeScopeClearHandler>((scope) => {
     const scopeRevision = (noticeScopeRevisionsRef.current.get(scope) ?? 0) + 1;
@@ -1095,26 +1291,61 @@ export default function App() {
     setPiConversationTurns(turns);
   }, []);
 
+  const syncPiConversationRuntime = useCallback((entry: PiConversationRuntime) => {
+    if (!piRuntimesRef.current.has(entry) || entry.owner.workspaceKey !== currentAgentWorkspaceKey.current) return;
+    const activity = entry.activity;
+    if (activity) setPiConversationActivities(current => current[entry.owner.conversationId] === activity
+      ? current : { ...current, [entry.owner.conversationId]: activity });
+    if (entry.owner.conversationId !== piActiveConversationRef.current?.id) return;
+    replacePiConversationTurns(entry.turns);
+    piSessionRef.current = entry.session;
+    piActiveTurnRef.current = entry.active;
+    setPiGenerating(Boolean(entry.active));
+    setPiToolApproval(entry.approval);
+    setPiSessionStats(entry.stats);
+    setPiConversationError(entry.error);
+  }, [replacePiConversationTurns]);
+
   const applyPiConversationSnapshot = useCallback((snapshot: SideraConversationSnapshot) => {
+    const previous = piActiveConversationRef.current;
+    if (previous) {
+      const entry = piRuntimesRef.current.get(currentAgentWorkspaceKey.current, previous.id);
+      if (entry) entry.researchContext = agentResearchContextRef.current;
+    }
+    const existing = piRuntimesRef.current.get(currentAgentWorkspaceKey.current, snapshot.conversation.id);
+    const entry = piRuntimesRef.current.ensure({ workspaceKey: currentAgentWorkspaceKey.current,
+      databaseDir: piDatabaseDir, projectId: snapshot.conversation.projectId,
+      conversationId: snapshot.conversation.id }, snapshot.conversation, conversationTurnsFromSnapshot(snapshot));
+    if (!previous && agentResearchContextRef.current?.workspaceKey === entry.owner.workspaceKey) {
+      entry.researchContext = agentResearchContextRef.current;
+      agentWorkspaceMemoryRef.current.rememberScope(entry.owner.workspaceKey, entry.owner.conversationId, entry.researchContext);
+    }
     piActiveConversationRef.current = snapshot.conversation;
     setPiActiveConversation(snapshot.conversation);
-    replacePiConversationTurns(conversationTurnsFromSnapshot(snapshot));
-    setPiConversationError(
-      snapshot.conversation.contextAvailable
-        ? ""
-        : "该会话的 Pi 上下文文件不可用；历史仍可阅读，请新建对话后继续。",
-    );
-    setPiSessionStats(null);
-    piSessionRef.current = null;
-  }, [replacePiConversationTurns]);
+    if (!snapshot.conversation.contextAvailable && !entry.active && snapshot.conversation.turnCount > 0) {
+      entry.error = "该会话的 Pi 上下文文件不可用；历史仍可阅读，请新建对话后继续。";
+    }
+    agentResearchContextRef.current = entry.researchContext;
+    setAgentResearchContext(entry.researchContext);
+    syncPiConversationRuntime(entry);
+    setAgentScopeRestoreIssue(agentWorkspaceMemoryRef.current.blockReason(entry.owner.workspaceKey, entry.owner.conversationId));
+    if (!existing && !entry.researchContext) restoreAgentResearchScope(entry.owner);
+  }, [piDatabaseDir, restoreAgentResearchScope, syncPiConversationRuntime]);
 
   const refreshPiConversationList = useCallback(async () => {
     if (!settings || !activeProject || !piDatabaseDir || !isDesktopRuntime()) return;
+    const workspaceEpoch = agentWorkspaceEpoch.current;
+    const conversationRevision = agentReadingConversationRevisionRef.current;
+    const scopeRevision = piConversationScopeRevisionRef.current;
+    if (agentWorkspaceKey !== currentAgentWorkspaceKey.current) return;
     const rows = await listSideraConversations({
       databaseDir: piDatabaseDir,
       projectId: activeProject.id,
       status: "all",
     });
+    if (agentWorkspaceKey !== currentAgentWorkspaceKey.current || workspaceEpoch !== agentWorkspaceEpoch.current
+      || conversationRevision !== agentReadingConversationRevisionRef.current
+      || scopeRevision !== piConversationScopeRevisionRef.current) return;
     setPiConversations(rows);
     const active = piActiveConversationRef.current;
     if (active) {
@@ -1124,40 +1355,45 @@ export default function App() {
         setPiActiveConversation(refreshed);
       }
     }
-  }, [activeProject, piDatabaseDir, settings]);
+  }, [activeProject, agentWorkspaceKey, piDatabaseDir, settings]);
 
   const persistPiTurn = useCallback(async (turn: SideraConversationTurn) => {
-    const conversation = piActiveConversationRef.current;
-    if (!settings || !activeProject || !piDatabaseDir || !conversation || !isDesktopRuntime()) return;
-    await upsertSideraConversationTurn({
-      databaseDir: piDatabaseDir,
-      projectId: activeProject.id,
-      conversationId: conversation.id,
-      id: turn.id,
-      submittedAtMs: turn.submittedAtMs,
-      userText: turn.userText,
-      assistantStatus: turn.assistant.status,
-      assistantMarkdown: turn.assistant.markdown,
-      entityRefs: turn.assistant.entityRefs,
-      retrievalMode: turn.assistant.retrievalMode,
-      citationStatus: turn.assistant.citationStatus,
-      evidenceGateStatus: turn.assistant.evidenceGateStatus,
-      usage: turn.assistant.usage,
-    });
-  }, [activeProject, piDatabaseDir, settings]);
+    const entry = piRuntimesRef.current.forMessage(turn.id);
+    if (!entry || !isDesktopRuntime()) return;
+    const owner = { ...entry.owner };
+    const frozen = structuredClone(turn);
+    // Serialize snapshots so an older streaming save cannot overwrite a terminal save.
+    const pending = piPersistQueueRef.current.catch(() => undefined).then(() => upsertSideraConversationTurn({
+      databaseDir: owner.databaseDir, projectId: owner.projectId, conversationId: owner.conversationId,
+      id: frozen.id, submittedAtMs: frozen.submittedAtMs, userText: frozen.userText,
+      assistantStatus: frozen.assistant.status, assistantMarkdown: frozen.assistant.markdown,
+      entityRefs: frozen.assistant.entityRefs, retrievalMode: frozen.assistant.retrievalMode,
+      citationStatus: frozen.assistant.citationStatus, evidenceGateStatus: frozen.assistant.evidenceGateStatus,
+      usage: frozen.assistant.usage,
+    }));
+    piPersistQueueRef.current = pending;
+    await pending;
+  }, []);
 
   const flushPiTurnCheckpoints = useCallback(async () => {
     window.clearTimeout(piCheckpointTimerRef.current);
     piCheckpointTimerRef.current = 0;
     const ids = Array.from(piPendingCheckpointIdsRef.current);
     piPendingCheckpointIdsRef.current.clear();
-    const turns = piConversationTurnsRef.current.filter((turn) => ids.includes(turn.id));
-    try {
-      await Promise.all(turns.map(persistPiTurn));
-    } catch (error) {
-      setPiConversationError(`对话保存失败：${describeSideraPiError(error)}`);
-    }
-  }, [persistPiTurn]);
+    await Promise.all(ids.map(async id => {
+      const entry = piRuntimesRef.current.forMessage(id);
+      const turn = entry?.turns.find(value => value.id === id);
+      if (!entry || !turn) return;
+      try { await persistPiTurn(turn); }
+      catch (error) {
+        entry.error = `对话保存失败：${describeSideraPiError(error)}`;
+        syncPiConversationRuntime(entry);
+      }
+    }));
+    // A terminal flush may already have drained the pending IDs; still await
+    // its queued writes before workspace recovery, deletion, or teardown.
+    await piPersistQueueRef.current.catch(() => undefined);
+  }, [persistPiTurn, syncPiConversationRuntime]);
 
   const checkpointPiTurn = useCallback((turnId: string, immediate = false) => {
     piPendingCheckpointIdsRef.current.add(turnId);
@@ -1176,17 +1412,43 @@ export default function App() {
     updater: (turn: SideraConversationTurn) => SideraConversationTurn,
     immediate = false,
   ) => {
-    const next = piConversationTurnsRef.current.map((turn) => (
-      turn.assistant.id === messageId ? updater(turn) : turn
-    ));
-    replacePiConversationTurns(next);
-    checkpointPiTurn(messageId, immediate);
-  }, [checkpointPiTurn, replacePiConversationTurns]);
+    const entry = piRuntimesRef.current.update(messageId, updater);
+    if (entry) {
+      syncPiConversationRuntime(entry);
+      checkpointPiTurn(messageId, immediate);
+    }
+  }, [checkpointPiTurn, syncPiConversationRuntime]);
 
-  const notifyPiTurnSettled = useCallback(() => {
-    for (const resolve of piTurnSettledWaitersRef.current) resolve();
-    piTurnSettledWaitersRef.current.clear();
+  const notifyPiTurnSettled = useCallback((messageId: string) => {
+    for (const resolve of piTurnSettledWaitersRef.current.get(messageId) ?? []) resolve();
+    piTurnSettledWaitersRef.current.delete(messageId);
   }, []);
+
+  const resetPiConversationRuntimes = useCallback((clearWorkspace = false) => {
+    for (const entry of piRuntimesRef.current.values()) {
+      if (entry.active) {
+        const messageId = entry.active.messageId;
+        piRuntimesRef.current.cancel(entry, "模型或项目设置已变化，本轮已停止；不会自动重发。");
+        checkpointPiTurn(messageId, true);
+        notifyPiTurnSettled(messageId);
+      }
+      entry.session = null;
+      entry.stats = null;
+      entry.generation += 1;
+      syncPiConversationRuntime(entry);
+    }
+    const previous = piRuntimeResetRef.current;
+    const reset = previous.catch(() => undefined).then(async () => {
+      await flushPiTurnCheckpoints();
+      await stopSideraPiSession();
+      if (clearWorkspace) {
+        piRuntimesRef.current.clear();
+        setPiConversationActivities({});
+      }
+    });
+    piRuntimeResetRef.current = reset;
+    return reset;
+  }, [checkpointPiTurn, flushPiTurnCheckpoints, notifyPiTurnSettled, syncPiConversationRuntime]);
 
   useEffect(() => {
     if (!notice) return undefined;
@@ -1387,7 +1649,10 @@ export default function App() {
       }
       setLoading(true);
       try {
-        await seedResearchDataIfEmpty();
+        const acceptance = import.meta.env.DEV && isDesktopRuntime()
+          ? (await getLibrarySetupState()).devAcceptance : undefined;
+        if (acceptance) await initializeDevAcceptanceProjects(acceptance);
+        else await seedResearchDataIfEmpty();
         await reconcileInterruptedAiTaskLogs();
         let nextSettings = await getAiSettings();
         const nextProject = await getActiveProject();
@@ -1598,6 +1863,33 @@ export default function App() {
     setInstitutionBrowserPresentation(next);
   }
 
+  async function loadExactCommittedGalaxyPayload(
+    nextSettings: AiSettings,
+    project: Project,
+    expectedSnapshotId: string,
+  ) {
+    const payload = await getV20GalaxyPayload({
+      databaseDir: nextSettings.databaseDir,
+      projectId: project.id,
+      mode: "nebula",
+    });
+    if (!payload.ready || !payload.snapshotId) {
+      throw new Error(payload.message || "正式 V20 星图载荷尚未准备好。");
+    }
+    if (payload.snapshotId !== expectedSnapshotId) {
+      throw new Error(`正式载荷快照不匹配：期望 ${expectedSnapshotId}，实际 ${payload.snapshotId}。`);
+    }
+    const key = galaxySessionCacheKey(nextSettings.databaseDir, project.id);
+    updateGalaxySession(key, {
+      payload,
+      loading: false,
+      error: "",
+      notice: payload.message,
+      phase: "ready",
+    });
+    return payload;
+  }
+
   useLayoutEffect(() => {
     const workspace = workspaceRef.current;
     if (!workspace) return;
@@ -1626,19 +1918,30 @@ export default function App() {
     if (!settings || !activeProject || !isDesktopRuntime() || !piDatabaseDir) return;
     const revision = piConversationScopeRevisionRef.current + 1;
     piConversationScopeRevisionRef.current = revision;
+    const navigationRequest = ++piConversationNavigationRequestRef.current;
+    const workspaceEpoch = agentWorkspaceEpoch.current;
     let disposed = false;
+    const initializationIsCurrent = () => !disposed && revision === piConversationScopeRevisionRef.current
+      && navigationRequest === piConversationNavigationRequestRef.current
+      && agentWorkspaceKey === currentAgentWorkspaceKey.current && workspaceEpoch === agentWorkspaceEpoch.current;
     setPiConversationLoading(true);
     setPiToolApproval(null);
     piSessionRef.current = null;
     piActiveTurnRef.current = null;
     setPiGenerating(false);
-    void stopSideraPiSession().catch(() => undefined);
     void (async () => {
       try {
+        await resetPiConversationRuntimes(true);
+        if (!initializationIsCurrent()) return;
+        if ((await getSideraPiStatus()).supportsBackgroundSessions) {
+          await recoverInterruptedSideraConversationTurns({ databaseDir: piDatabaseDir, projectId: activeProject.id });
+          if (!initializationIsCurrent()) return;
+        }
         let snapshot = await openRecentSideraConversation({
           databaseDir: piDatabaseDir,
           projectId: activeProject.id,
         });
+        if (!initializationIsCurrent()) return;
         if (!snapshot) {
           snapshot = await createSideraConversation({
             databaseDir: piDatabaseDir,
@@ -1648,18 +1951,19 @@ export default function App() {
             model: settings.model,
           });
         }
+        if (!initializationIsCurrent()) return;
         const conversations = await listSideraConversations({
           databaseDir: piDatabaseDir,
           projectId: activeProject.id,
           status: "all",
         });
-        if (disposed || revision !== piConversationScopeRevisionRef.current) return;
+        if (!initializationIsCurrent()) return;
         applyPiConversationSnapshot(snapshot);
         setPiConversations(conversations);
       } catch (error) {
-        if (!disposed) setPiConversationError(`对话历史初始化失败：${describeSideraPiError(error)}`);
+        if (initializationIsCurrent()) setPiConversationError(`对话历史初始化失败：${describeSideraPiError(error)}`);
       } finally {
-        if (!disposed) setPiConversationLoading(false);
+        if (initializationIsCurrent()) setPiConversationLoading(false);
       }
     })();
     return () => {
@@ -1667,10 +1971,11 @@ export default function App() {
     };
   }, [
     activeProject?.id,
+    agentWorkspaceKey,
     applyPiConversationSnapshot,
     piDatabaseDir,
-    settings?.model,
-    settings?.provider,
+    resetPiConversationRuntimes,
+    Boolean(settings),
   ]);
 
   useEffect(() => () => {
@@ -1686,162 +1991,51 @@ export default function App() {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listenSideraPiEvents((event) => {
-      if (disposed || event.sequence <= piLastEventSequenceRef.current) return;
-      piLastEventSequenceRef.current = event.sequence;
-
-      if (event.type === "session-ready") {
-        piSessionRef.current = {
-          sessionId: event.sessionId,
-          provider: event.provider,
-          model: event.model,
-          packageVersion: "0.82.1",
-        };
-        setPiConversationError("");
-        return;
+      if (disposed) return;
+      const entry = piRuntimesRef.current.accept(event);
+      if (!entry) return;
+      const visible = entry.owner.workspaceKey === currentAgentWorkspaceKey.current
+        && entry.owner.conversationId === piActiveConversationRef.current?.id;
+      if (event.type === "runtime-error") {
+        entry.error = describeSideraPiError(new Error(`${event.code}:${event.message}`));
       }
-
-      if (event.type === "tool-approval-requested") {
-        setPiAgentTerminalActivity(null);
-        setPiToolApproval(event.request);
-        return;
+      syncPiConversationRuntime(entry);
+      const messageId = ("messageId" in event ? event.messageId : undefined)
+        ?? (event.type === "runtime-error" ? entry.turns.at(-1)?.id : undefined);
+      if (messageId) {
+        const terminal = event.type === "turn-complete" || event.type === "turn-cancelled" || event.type === "runtime-error";
+        if (event.type !== "turn-start") checkpointPiTurn(messageId, terminal || event.type === "assistant-replace");
+        if (terminal) {
+          notifyPiTurnSettled(messageId);
+          const generation = entry.generation;
+          void getSideraPiSessionStats(entry.owner.conversationId).then(stats => {
+            if (!piRuntimesRef.current.has(entry) || entry.generation !== generation
+              || stats.sessionId !== entry.owner.conversationId) return;
+            entry.stats = stats;
+            syncPiConversationRuntime(entry);
+          }).catch(() => undefined);
+          void refreshPiConversationList().catch(() => undefined);
+        }
       }
-
-      if (event.type === "tool-approval-resolved") {
-        setPiToolApproval((current) => (
-          current?.approvalId === event.approvalId ? null : current
-        ));
-        return;
-      }
-
-      const currentSessionId = piSessionRef.current?.sessionId;
-      if ("sessionId" in event && event.sessionId && currentSessionId && event.sessionId !== currentSessionId) return;
-
-      if (event.type === "turn-start") {
+      if (!visible) return; // Background A never changes B's global notices or approval UI.
+      if (event.type === "turn-start" || event.type === "tool-approval-requested" || event.type === "turn-cancelled") {
         window.clearTimeout(piAgentActivityTimerRef.current);
         setPiAgentTerminalActivity(null);
-        piActiveTurnRef.current = {
-          sessionId: event.sessionId,
-          messageId: event.messageId,
-          revision: event.revision,
-        };
-        setPiGenerating(true);
-        return;
-      }
-
-      if (event.type === "assistant-delta") {
-        const active = piActiveTurnRef.current;
-        if (!active || active.messageId !== event.messageId || event.revision < active.revision) return;
-        updatePiConversationTurn(event.messageId, (turn) => ({
-          ...turn,
-          assistant: {
-            ...turn.assistant,
-            status: "streaming",
-            markdown: turn.assistant.markdown + event.delta,
-          },
-        }));
-        return;
-      }
-
-      if (event.type === "assistant-replace") {
-        const active = piActiveTurnRef.current;
-        if (!active || active.messageId !== event.messageId || event.revision !== active.revision) return;
-        updatePiConversationTurn(event.messageId, (turn) => ({
-          ...turn,
-          assistant: {
-            ...turn.assistant,
-            status: "streaming",
-            markdown: event.markdown,
-          },
-        }), true);
-        return;
-      }
-
-      if (event.type === "tool-stage") {
-        const active = piActiveTurnRef.current;
-        if (!active || active.messageId !== event.messageId || event.revision < active.revision) return;
-        updatePiConversationTurn(event.messageId, (turn) => ({
-          ...turn,
-          assistant: { ...turn.assistant, status: "streaming", toolStage: event.stage },
-        }));
-        return;
-      }
-
-      if (event.type === "turn-complete" || event.type === "turn-cancelled") {
-        const active = piActiveTurnRef.current;
-        if (!active || active.messageId !== event.messageId || event.revision < active.revision) return;
-        const status = event.type === "turn-cancelled" ? "cancelled" : "complete";
-        updatePiConversationTurn(event.messageId, (turn) => (
-          event.type === "turn-complete"
-            ? {
-                ...turn,
-                assistant: {
-                  ...turn.assistant,
-                  status,
-                  toolStage: undefined,
-                  entityRefs: event.entityRefs,
-                  retrievalMode: event.retrievalMode,
-                  citationStatus: event.citationStatus,
-                  evidenceGateStatus: event.evidenceGateStatus,
-                  usage: event.usage,
-                },
-              }
-            : {
-                ...turn,
-                assistant: { ...turn.assistant, status, toolStage: undefined },
-              }
-        ), true);
-        piActiveTurnRef.current = null;
-        notifyPiTurnSettled();
-        setPiGenerating(false);
-        setPiToolApproval(null);
-        if (event.type === "turn-complete") {
-          publishPiAgentTerminalActivity("complete");
-        } else {
-          window.clearTimeout(piAgentActivityTimerRef.current);
-          setPiAgentTerminalActivity(null);
-        }
-        void getSideraPiSessionStats().then(setPiSessionStats).catch(() => undefined);
-        void refreshPiConversationList().catch(() => undefined);
-        return;
-      }
-
-      if (event.type === "runtime-error") {
-        const message = describeSideraPiError(new Error(`${event.code}:${event.message}`));
-        const active = piActiveTurnRef.current;
-        if (active) {
-          updatePiConversationTurn(active.messageId, (turn) => ({
-            ...turn,
-            assistant: {
-              ...turn.assistant,
-              status: "failed",
-              markdown: turn.assistant.markdown || "本轮回答未能完成。",
-            },
-          }), true);
-        }
-        piActiveTurnRef.current = null;
-        notifyPiTurnSettled();
-        setPiGenerating(false);
-        setPiToolApproval(null);
-        setPiConversationError(message);
+      } else if (event.type === "turn-complete") {
+        publishPiAgentTerminalActivity("complete");
+      } else if (event.type === "runtime-error") {
         publishPiAgentTerminalActivity("failed");
-        if (activeViewRef.current !== "agent") showNotice(message, "error");
+        if (activeViewRef.current !== "agent") showNotice(entry.error, "error");
       }
-    }).then((dispose) => {
+    }).then(dispose => {
       if (disposed) dispose();
       else unlisten = dispose;
-    }).catch((error) => {
-      if (!disposed) {
-        const message = describeSideraPiError(error);
-        setPiConversationError(message);
-        publishPiAgentTerminalActivity("failed");
-        if (activeViewRef.current !== "agent") showNotice(message, "error");
-      }
+    }).catch(error => {
+      if (!disposed) setPiConversationError(describeSideraPiError(error));
     });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [notifyPiTurnSettled, publishPiAgentTerminalActivity, refreshPiConversationList, showNotice, updatePiConversationTurn]);
+    return () => { disposed = true; unlisten?.(); };
+  }, [checkpointPiTurn, notifyPiTurnSettled, publishPiAgentTerminalActivity,
+    refreshPiConversationList, showNotice, syncPiConversationRuntime]);
 
   const piConfigKey = settings && activeProject
     ? [
@@ -1859,196 +2053,165 @@ export default function App() {
     if (!piConfigKey) return;
     const previous = piConfigKeyRef.current;
     piConfigKeyRef.current = piConfigKey;
-    if (!previous || previous === piConfigKey || !piSessionRef.current) return;
-    const active = piActiveTurnRef.current;
-    if (active) {
-      updatePiConversationTurn(active.messageId, (turn) => ({
-        ...turn,
-        assistant: { ...turn.assistant, status: "cancelled" },
-      }), true);
-    }
-    piActiveTurnRef.current = null;
-    notifyPiTurnSettled();
-    piSessionRef.current = null;
-    setPiGenerating(false);
-    setPiConversationError("模型或项目设置已变化，下一条问题将开始新的 Pi 会话。");
-    void stopSideraPiSession().catch(() => undefined);
-  }, [notifyPiTurnSettled, piConfigKey, updatePiConversationTurn]);
+    if (!previous || previous === piConfigKey || !piRuntimesRef.current.values().some(entry => entry.session || entry.active)) return;
+    void resetPiConversationRuntimes().catch(error => setPiConversationError(describeSideraPiError(error)));
+  }, [piConfigKey, resetPiConversationRuntimes]);
 
   const submitSideraPrompt = useCallback(async (event: AgentPromptSubmitEvent) => {
+    const submittedWorkspaceEpoch = agentWorkspaceEpoch.current;
+    const workspaceKey = currentAgentWorkspaceKey.current;
+    const submittedTurns = piConversationTurnsRef.current;
+    const submissionIsCurrent = () => submittedWorkspaceEpoch === agentWorkspaceEpoch.current
+      && workspaceKey === currentAgentWorkspaceKey.current
+      && (!event.researchWorkspaceKey || event.researchWorkspaceKey === workspaceKey);
+    if (!submissionIsCurrent()) {
+      setPiConversationError("研究范围所属库或项目已切换，请重新选择。"); return;
+    }
+    const scopeIssue = agentWorkspaceMemoryRef.current.blockReason(workspaceKey, piActiveConversationRef.current?.id);
+    if (scopeIssue) { setPiConversationError(scopeIssue); return; }
     const messageId = globalThis.crypto?.randomUUID?.()
       ?? `sidera-pi-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     let conversation = piActiveConversationRef.current;
-    if (!conversation && settings && activeProject) {
-      try {
+    let entry: PiConversationRuntime | undefined;
+    try {
+      await piRuntimeResetRef.current;
+      if (!submissionIsCurrent()) return;
+      if (!settings || !activeProject) throw new Error("当前项目或模型设置尚未就绪，请先打开设置完成配置。");
+      if (!conversation) {
         const snapshot = await createSideraConversation({
-          databaseDir: piDatabaseDir,
-          projectId: activeProject.id,
-          conversationId: globalThis.crypto?.randomUUID?.(),
-          provider: settings.provider,
-          model: settings.model,
+          databaseDir: piDatabaseDir, projectId: activeProject.id,
+          conversationId: globalThis.crypto?.randomUUID?.(), provider: settings.provider, model: settings.model,
         });
+        if (!submissionIsCurrent()) return;
+        adoptAgentToolsForConversation(snapshot.conversation.id);
         applyPiConversationSnapshot(snapshot);
         conversation = snapshot.conversation;
-      } catch (error) {
-        setPiConversationError(`新对话创建失败：${describeSideraPiError(error)}`);
-        return;
       }
-    }
-    const nextTurn: SideraConversationTurn = {
-      id: messageId,
-      submittedAtMs: event.submittedAtMs,
-      userText: event.text,
-      assistant: { id: messageId, status: "streaming", markdown: "", entityRefs: [] },
-    };
-    replacePiConversationTurns([...piConversationTurnsRef.current, nextTurn]);
-    setPiConversationError("");
-    if (!settings || !activeProject) {
-      updatePiConversationTurn(messageId, (turn) => ({
-        ...turn,
-        assistant: { ...turn.assistant, status: "failed", markdown: "本轮回答未能开始。" },
-      }), true);
-      setPiConversationError("当前项目或模型设置尚未就绪，请先打开设置完成配置。");
-      return;
-    }
-    if (piGenerating) {
-      updatePiConversationTurn(messageId, (turn) => ({
-        ...turn,
-        assistant: { ...turn.assistant, status: "failed", markdown: "上一轮回答仍在结束中。" },
-      }), true);
-      setPiConversationError("上一轮回答仍在结束中，请稍后再试。");
-      return;
-    }
-    // `conversationGenerating` is the visible submission gate. Terminal RPC
-    // events and invoke responses use separate Tauri channels, so reconcile a
-    // stale ref here and let the Rust singleton remain the authoritative guard
-    // against a genuinely concurrent turn.
-    piActiveTurnRef.current = null;
-    window.clearTimeout(piAgentActivityTimerRef.current);
-    setPiAgentTerminalActivity(null);
-    setPiGenerating(true);
-    try {
-      if (conversation && !conversation.contextAvailable && conversation.turnCount > 0) {
-        throw new Error("该会话的 Pi 上下文不可恢复，请新建对话后继续。");
+      entry = piRuntimesRef.current.ensure({ workspaceKey, databaseDir: piDatabaseDir,
+        projectId: activeProject.id, conversationId: conversation.id }, conversation, submittedTurns);
+      const nextTurn: SideraConversationTurn = {
+        id: messageId, submittedAtMs: event.submittedAtMs, userText: event.text,
+        researchScopeLabel: event.researchScopeLabel,
+        assistant: { id: messageId, status: "streaming", markdown: "", entityRefs: [] },
+      };
+      piRuntimesRef.current.begin(entry, nextTurn);
+      syncPiConversationRuntime(entry);
+      window.clearTimeout(piAgentActivityTimerRef.current);
+      setPiAgentTerminalActivity(null);
+      if (!conversation.contextAvailable && conversation.turnCount > 0) {
+        // A first-turn cancellation can settle before Pi flushes its new
+        // session file. Recheck the exact owner before trusting that snapshot.
+        const recoveryOwner = { ...entry.owner };
+        const recovered = (await listSideraConversations({
+          databaseDir: recoveryOwner.databaseDir, projectId: recoveryOwner.projectId, status: "all",
+        })).find(row => row.id === recoveryOwner.conversationId && row.projectId === recoveryOwner.projectId);
+        if (!submissionIsCurrent() || !piRuntimesRef.current.has(entry)
+          || entry.active?.messageId !== messageId) return;
+        if (!recovered?.contextAvailable) {
+          throw new Error("该会话的 Pi 上下文不可恢复，请新建对话后继续。");
+        }
+        entry.conversation = recovered;
+        setPiConversations(rows => rows.map(row => row.id === recovered.id
+          && row.projectId === recovered.projectId ? recovered : row));
+        if (piActiveConversationRef.current?.id === recovered.id) {
+          piActiveConversationRef.current = recovered;
+          setPiActiveConversation(recovered);
+        }
       }
       await persistPiTurn(nextTurn);
+      if (!submissionIsCurrent() || !piRuntimesRef.current.has(entry) || entry.active?.messageId !== messageId) return;
+      if (piRuntimesRef.current.values().some(other => other !== entry && other.active)) {
+        const status = await getSideraPiStatus();
+        // A live Vite frontend can temporarily be paired with the old desktop.
+        // Never let an old singleton runtime replace A when B is submitted.
+        if (!status.supportsBackgroundSessions) throw new Error("当前桌面运行时尚未更新为后台多会话版本；A 已保留，请更新开发版后再发送 B。");
+      }
+      if (!submissionIsCurrent() || !piRuntimesRef.current.has(entry) || entry.active?.messageId !== messageId) return;
       const session = await startSideraPiSession({
-        projectId: activeProject.id,
-        conversationId: conversation!.id,
-        databaseDir: piDatabaseDir,
-        provider: settings.provider,
-        baseUrl: settings.baseUrl,
-        model: settings.model,
-        useEnvKey: settings.useEnvKey,
+        projectId: entry.owner.projectId, conversationId: entry.owner.conversationId,
+        databaseDir: entry.owner.databaseDir, provider: settings.provider,
+        baseUrl: settings.baseUrl, model: settings.model, useEnvKey: settings.useEnvKey,
         cacheRetention: settings.sideraCacheRetention,
       });
-      piSessionRef.current = session;
-      piActiveTurnRef.current = {
-        sessionId: session.sessionId,
-        messageId,
-        revision: 0,
-      };
+      if (!submissionIsCurrent() || !piRuntimesRef.current.has(entry) || entry.active?.messageId !== messageId) {
+        if (session.processEpoch !== undefined) await stopSideraPiSession(session.sessionId, {
+          databaseDir: entry.owner.databaseDir, projectId: entry.owner.projectId, processEpoch: session.processEpoch,
+        });
+        return;
+      }
+      entry.session = session;
+      syncPiConversationRuntime(entry);
       await submitSideraPiPrompt({
-        sessionId: session.sessionId,
-        messageId,
-        prompt: event.text,
-        readingContext: event.readingContext,
-      });
+        sessionId: session.sessionId, messageId, prompt: event.text,
+        readingContext: event.readingContext, researchContext: event.researchContext,
+        institutionContext: event.institutionContext,
+      }, { databaseDir: entry.owner.databaseDir, projectId: entry.owner.projectId, processEpoch: session.processEpoch });
     } catch (error) {
       const message = describeSideraPiError(error);
-      piActiveTurnRef.current = null;
-      setPiGenerating(false);
-      updatePiConversationTurn(messageId, (turn) => ({
-        ...turn,
-        assistant: { ...turn.assistant, status: "failed", markdown: "本轮回答未能开始。" },
-      }), true);
-      setPiConversationError(message);
-      publishPiAgentTerminalActivity("failed");
-      if (activeViewRef.current !== "agent") showNotice(message, "error");
+      if (entry && piRuntimesRef.current.has(entry) && entry.active?.messageId === messageId) {
+        entry.active = null;
+        entry.approval = null;
+        entry.activity = "failed";
+        entry.error = message;
+        updatePiConversationTurn(messageId, turn => ({ ...turn, assistant: { ...turn.assistant,
+          status: "failed", markdown: turn.assistant.markdown || message,
+          entityRefs: [], evidenceGateStatus: "invalid" } }), true);
+        notifyPiTurnSettled(messageId);
+      } else if (submissionIsCurrent() && !entry) setPiConversationError(message);
     }
-  }, [
-    activeProject,
-    applyPiConversationSnapshot,
-    persistPiTurn,
-    piDatabaseDir,
-    piGenerating,
-    publishPiAgentTerminalActivity,
-    replacePiConversationTurns,
-    settings,
-    showNotice,
-    updatePiConversationTurn,
-  ]);
+  }, [activeProject, adoptAgentToolsForConversation, applyPiConversationSnapshot, notifyPiTurnSettled,
+    persistPiTurn, piDatabaseDir, settings, syncPiConversationRuntime, updatePiConversationTurn]);
 
   const stopSideraGeneration = useCallback(() => {
-    const active = piActiveTurnRef.current;
-    if (!active) {
-      setPiGenerating(false);
-      return;
+    const id = piActiveConversationRef.current?.id;
+    const entry = id ? piRuntimesRef.current.get(currentAgentWorkspaceKey.current, id) : undefined;
+    const active = entry?.active;
+    if (!entry || !active) return;
+    const pendingStart = active.revision === 0;
+    if (pendingStart) {
+      piRuntimesRef.current.cancel(entry);
+      syncPiConversationRuntime(entry);
+      checkpointPiTurn(active.messageId, true);
+      notifyPiTurnSettled(active.messageId);
     }
-    void abortSideraPiTurn({
-      sessionId: active.sessionId,
-      messageId: active.messageId,
-    }).catch((error) => {
-      const message = describeSideraPiError(error);
-      setPiConversationError(message);
-      publishPiAgentTerminalActivity("failed");
-      if (activeViewRef.current !== "agent") showNotice(message, "error");
+    void abortSideraPiTurn({ sessionId: active.sessionId, messageId: active.messageId }).catch(error => {
+      if (pendingStart && String(error).includes("SIDERA_PI_SESSION_NOT_STARTED")) return;
+      entry.error = describeSideraPiError(error);
+      syncPiConversationRuntime(entry);
     });
-  }, [publishPiAgentTerminalActivity, showNotice]);
+  }, [checkpointPiTurn, notifyPiTurnSettled, syncPiConversationRuntime]);
 
-  const preparePiConversationChange = useCallback(async (reason: string) => {
-    const activeTurn = piActiveTurnRef.current;
-    if (activeTurn) {
-      if (!window.confirm(`当前回答仍在生成。${reason}会先停止本轮且不会自动重试，是否继续？`)) {
-        return false;
-      }
-      let cancelSettledWait = () => undefined;
-      const settled = new Promise<void>((resolve, reject) => {
-        let timer = 0;
-        const finish = () => {
-          window.clearTimeout(timer);
-          piTurnSettledWaitersRef.current.delete(finish);
-          resolve();
-        };
-        cancelSettledWait = () => {
-          window.clearTimeout(timer);
-          piTurnSettledWaitersRef.current.delete(finish);
-        };
-        piTurnSettledWaitersRef.current.add(finish);
-        timer = window.setTimeout(() => {
-          piTurnSettledWaitersRef.current.delete(finish);
-          reject(new Error("等待当前回答停止超时；会话未切换。"));
-        }, 10_000);
-      });
-      try {
-        await abortSideraPiTurn({
-          sessionId: activeTurn.sessionId,
-          messageId: activeTurn.messageId,
-        });
-        await settled;
-      } catch (error) {
-        cancelSettledWait();
-        setPiConversationError(describeSideraPiError(error));
-        return false;
-      }
-    }
-    try {
-      await flushPiTurnCheckpoints();
-      await stopSideraPiSession();
-    } catch (error) {
-      setPiConversationError(describeSideraPiError(error));
-      return false;
-    }
-    piSessionRef.current = null;
-    piActiveTurnRef.current = null;
-    setPiGenerating(false);
-    setPiToolApproval(null);
-    return true;
-  }, [flushPiTurnCheckpoints]);
+  const preparePiConversationChange = useCallback(async (_reason: string, isCurrent: () => boolean = () => true) => {
+    if (!isCurrent()) return false;
+    // Navigation invalidates only view-owned intents, never conversation-owned work.
+    agentReadingConversationRevisionRef.current += 1;
+    setAgentReadingDraftIntent(null);
+    setAgentTools(value => value.reader ? { ...value, reader: { ...value.reader, anchor: undefined } } : value);
+    await piRuntimeResetRef.current;
+    if (!isCurrent()) return false;
+    // Checkpoints already carry immutable owners and are serialized. A slow A
+    // save must not prevent the user from opening B.
+    void flushPiTurnCheckpoints();
+    return isCurrent();
+  }, [flushPiTurnCheckpoints, setAgentTools]);
+
+  const beginPiConversationNavigation = useCallback(() => {
+    if (agentWorkspaceKey !== currentAgentWorkspaceKey.current) return () => false;
+    const request = ++piConversationNavigationRequestRef.current;
+    const workspaceEpoch = agentWorkspaceEpoch.current;
+    const scopeRevision = piConversationScopeRevisionRef.current;
+    return () => request === piConversationNavigationRequestRef.current
+      && agentWorkspaceKey === currentAgentWorkspaceKey.current && workspaceEpoch === agentWorkspaceEpoch.current
+      && scopeRevision === piConversationScopeRevisionRef.current;
+  }, [agentWorkspaceKey]);
 
   const createNewPiConversation = useCallback(async () => {
     if (!settings || !activeProject || !piDatabaseDir || !isDesktopRuntime()) return;
-    if (!await preparePiConversationChange("新建对话")) return;
+    const navigationIsCurrent = beginPiConversationNavigation();
+    if (!await preparePiConversationChange("新建对话", navigationIsCurrent) || !navigationIsCurrent()) {
+      if (navigationIsCurrent()) setPiConversationLoading(false);
+      return;
+    }
     setPiConversationLoading(true);
     try {
       const snapshot = await createSideraConversation({
@@ -2058,19 +2221,24 @@ export default function App() {
         provider: settings.provider,
         model: settings.model,
       });
+      if (!navigationIsCurrent()) return;
       applyPiConversationSnapshot(snapshot);
       await refreshPiConversationList();
     } catch (error) {
-      setPiConversationError(`新对话创建失败：${describeSideraPiError(error)}`);
+      if (navigationIsCurrent()) setPiConversationError(`新对话创建失败：${describeSideraPiError(error)}`);
     } finally {
-      setPiConversationLoading(false);
+      if (navigationIsCurrent()) setPiConversationLoading(false);
     }
-  }, [activeProject, applyPiConversationSnapshot, piDatabaseDir, preparePiConversationChange, refreshPiConversationList, settings]);
+  }, [activeProject, applyPiConversationSnapshot, beginPiConversationNavigation, piDatabaseDir, preparePiConversationChange, refreshPiConversationList, settings]);
 
   const openPiConversationById = useCallback(async (conversationId: string) => {
     if (!settings || !activeProject || !piDatabaseDir || !isDesktopRuntime()) return;
     if (piActiveConversationRef.current?.id === conversationId) return;
-    if (!await preparePiConversationChange("切换对话")) return;
+    const navigationIsCurrent = beginPiConversationNavigation();
+    if (!await preparePiConversationChange("切换对话", navigationIsCurrent) || !navigationIsCurrent()) {
+      if (navigationIsCurrent()) setPiConversationLoading(false);
+      return;
+    }
     setPiConversationLoading(true);
     try {
       const snapshot = await openSideraConversation({
@@ -2078,14 +2246,15 @@ export default function App() {
         projectId: activeProject.id,
         conversationId,
       });
+      if (!navigationIsCurrent()) return;
       applyPiConversationSnapshot(snapshot);
       await refreshPiConversationList();
     } catch (error) {
-      setPiConversationError(`对话打开失败：${describeSideraPiError(error)}`);
+      if (navigationIsCurrent()) setPiConversationError(`对话打开失败：${describeSideraPiError(error)}`);
     } finally {
-      setPiConversationLoading(false);
+      if (navigationIsCurrent()) setPiConversationLoading(false);
     }
-  }, [activeProject, applyPiConversationSnapshot, piDatabaseDir, preparePiConversationChange, refreshPiConversationList, settings]);
+  }, [activeProject, applyPiConversationSnapshot, beginPiConversationNavigation, piDatabaseDir, preparePiConversationChange, refreshPiConversationList, settings]);
 
   const renamePiConversationById = useCallback(async (conversationId: string, title: string) => {
     if (!settings || !activeProject || !piDatabaseDir || !title.trim() || !isDesktopRuntime()) return;
@@ -2164,6 +2333,21 @@ export default function App() {
     if (isCurrent && !await preparePiConversationChange("删除当前归档对话")) return;
     setPiConversationLoading(true);
     try {
+      const entry = piRuntimesRef.current.get(currentAgentWorkspaceKey.current, conversationId);
+      if (entry) {
+        if (entry.active || entry.session && (await getSideraPiStatus()).supportsBackgroundSessions) {
+          await stopSideraPiSession(conversationId, { databaseDir: entry.owner.databaseDir,
+            projectId: entry.owner.projectId, processEpoch: entry.session?.processEpoch });
+        }
+        if (entry.active) {
+          const messageId = entry.active.messageId;
+          piRuntimesRef.current.cancel(entry);
+          checkpointPiTurn(messageId, true);
+          notifyPiTurnSettled(messageId);
+        }
+        await flushPiTurnCheckpoints();
+        piRuntimesRef.current.remove(entry);
+      }
       await deleteSideraConversation({
         databaseDir: piDatabaseDir,
         projectId: activeProject.id,
@@ -2191,7 +2375,8 @@ export default function App() {
     } finally {
       setPiConversationLoading(false);
     }
-  }, [activeProject, applyPiConversationSnapshot, piConversations, piDatabaseDir, preparePiConversationChange, refreshPiConversationList, settings]);
+  }, [activeProject, applyPiConversationSnapshot, checkpointPiTurn, flushPiTurnCheckpoints, notifyPiTurnSettled,
+    piConversations, piDatabaseDir, preparePiConversationChange, refreshPiConversationList, settings]);
 
   const decidePiToolApproval = useCallback(async (decision: "approved" | "rejected") => {
     const approval = piToolApproval;
@@ -2698,15 +2883,80 @@ export default function App() {
                 agentMountRevision,
               )}
               settings={settings}
+              workspaceMemory={agentWorkspaceMemoryRef.current}
+              researchWorkspaceKey={agentWorkspaceKey}
+              researchScopeRestoreIssue={agentScopeRestoreIssue}
               activeProject={activeProject}
               hotspots={hotspots}
               shellPresentation={institutionBrowserVisible || documentReaderActive ? "suspended" : activeView === "agent" ? "agent" : usesWorkbenchBackground ? "workbench" : "suspended"}
               windowGeometryTransitionActive={windowGeometryTransitionActive}
+              backgroundSuspended={agentToolsVisible}
+              toolWorkspaceOpen={agentToolsVisible}
+              retainToolPanel={activeView === "agent" && agentToolsReady && agentToolsKey === agentWorkspaceKey
+                && agentTools.tool === "reader" && Boolean(agentTools.reader?.versionId)}
+              toolWorkspaceExpanded={agentToolsVisible && agentTools.expanded}
+              toolIntentNonce={agentTools.intentNonce}
+              researchContext={agentResearchContext && isAgentResearchContextCurrent(agentResearchContext, agentWorkspaceKey, v20Snapshot?.snapshotId) ? agentResearchContext : null}
+              onClearResearchContext={() => chooseAgentResearchContext(null)}
+              institutionSourceRequestNonce={institutionSourceRequestNonce}
+              onChooseInstitutionSource={() => {
+                if (piConversationLoading) return;
+                chooseAgentResearchContext({ kind: "institution", workspaceKey: agentWorkspaceKey,
+                  institutionContext: { institutionId: "whu" }, label: "武大在线 · 题录／摘要" });
+              }}
+              readingDraftIntent={agentReadingDraftIntent} readingDraftOrigin={agentReadingOrigin}
+              onAcceptReadingDraft={(intent) => {
+                const update = acceptAgentReadingDraft(intent, getAgentReadingOrigin());
+                if (!update || intent.nonce !== agentReadingNonceRef.current
+                  || intent.nonce <= agentReadingAcceptedNonceRef.current || piConversationLoading) return false;
+                agentReadingAcceptedNonceRef.current = intent.nonce;
+                chooseAgentResearchContext(update.context); return true;
+              }}
+              onReadingDraftIntentHandled={(nonce) => setAgentReadingDraftIntent((value) => value?.nonce === nonce ? null : value)}
+              onOpenTool={(tool) => { setAgentToolsKey(agentWorkspaceKey); setAgentTools((value) => openAgentTool(value, tool)); }}
+              onCloseTools={() => setAgentTools(closeAgentTools)}
+              onExitToolExpanded={() => setAgentTools((value) => value.expanded ? ({ ...value, expanded: false }) : value)}
+              toolPanel={(showConversation, toolActive) => <Suspense fallback={<p role="status">正在加载研究工具…</p>}>
+                {agentToolsReady ? <AgentResearchTools key={agentToolSessionKey} databaseDir={agentDatabaseDir} projectId={activeProject.id}
+                  active={toolActive}
+                  institutionScope={piActiveConversation ? { databaseDir: agentDatabaseDir, projectId: activeProject.id, conversationId: piActiveConversation.id } : null}
+                  onUseInstitutionSource={() => { if (!piConversationLoading) { setInstitutionSourceRequestNonce((n) => n + 1); showConversation(); } }}
+                  onAcquireInstitutionPaper={(snapshot, candidate, evidenceId) => {
+                    if (piConversationLoading || !piActiveConversation || !readingOriginsEqual(agentReadingOrigin, getAgentReadingOrigin())) return;
+                    setInstitutionAcquisitionHandoff({ nonce: ++institutionHandoffNonce.current, origin: { ...agentReadingOrigin },
+                      owner: { databaseDir: agentDatabaseDir, projectId: activeProject.id, conversationId: piActiveConversation.id },
+                      snapshot: structuredClone(snapshot), candidate: structuredClone(candidate), evidenceId });
+                    setLiteratureWorkspaceTab("ingest"); setActiveView("search");
+                  }}
+                  workspaceKey={agentWorkspaceKey} snapshotId={v20Snapshot?.snapshotId} state={agentTools}
+                  restoreNotice={agentToolRestoreNotice}
+                  onChange={(update) => { if (!piConversationLoading && readingOriginsEqual(agentReadingOrigin, getAgentReadingOrigin())) setAgentTools(update); }}
+                  readingOrigin={agentReadingOrigin}
+                  onPrepareReadingAction={(action, scope, title, origin) => {
+                    if (!readingOriginsEqual(origin, getAgentReadingOrigin()) || piConversationLoading) return;
+                    try {
+                      setAgentReadingDraftIntent(createAgentReadingDraftIntent(action, scope, title, origin, ++agentReadingNonceRef.current));
+                    } catch (error) { showNotice(error instanceof Error ? error.message : "阅读问题准备失败。", "error"); }
+                  }}
+                  onUseScope={(scope) => {
+                    if (!readingOriginsEqual(agentReadingOrigin, getAgentReadingOrigin())) return;
+                    if (!isAgentResearchContextCurrent(scope, currentAgentWorkspaceKey.current, v20Snapshot?.snapshotId)) return;
+                    chooseAgentResearchContext(structuredClone(scope)); showConversation();
+                  }} onShowConversation={showConversation}
+                  onClose={() => { showConversation(); setAgentTools(closeAgentTools); }}
+                  onOpenPipeline={() => setActiveView("pipeline")} onOpenSemantic={() => setActiveView("galaxy")}
+                  onOpenHotspot={(hotspotId) => { setHotspotFocusIntent({ hotspotId, timestamp: Date.now() }); setActiveView("hotspots"); }}
+                  onOpenPaperPage={(paperId) => { setSearchFocusIntent({ paperId, query: "", timestamp: Date.now() }); setActiveView("search"); }}
+                  onRefresh={refreshAll} onNotice={(message, tone) => showNotice(message, tone === "error" ? "error" : "info")}
+                  service={documentReaderComposition.service} pdfAdapter={documentReaderComposition.pdfAdapter}
+                  onIndexActivityChange={setDocumentIndexActivity} /> : <p role="status">正在切换会话工具…</p>}
+              </Suspense>}
               navigationOpen={agentNavigationOpen}
               onCloseNavigation={closeAgentNavigation}
               onPromptSubmit={(event) => void submitSideraPrompt(event)}
               conversationTurns={piConversationTurns}
               conversationGenerating={piGenerating}
+              conversationActivities={piConversationActivities}
               conversationError={piConversationError}
               conversations={piConversations}
               activeConversationId={piActiveConversation?.id}
@@ -2726,24 +2976,21 @@ export default function App() {
               onInitialError={agentInitialCallbacks.error}
               forceStaticBackground={sideraStaticBackground}
               onOpenPaperDetail={(paperId, title) => {
-                setSearchFocusIntent({ query: title || "", paperId, timestamp: Date.now() });
-                setActiveView("search");
+                openAgentReader({ paperId, title });
               }}
               onOpenHotspotDetail={(hotspotId) => {
-                setHotspotFocusIntent({ hotspotId, timestamp: Date.now() });
-                setActiveView("hotspots");
+                setAgentToolsKey(agentWorkspaceKey);
+                setAgentTools((value) => focusAgentHotspot(value, hotspotId));
               }}
               onOpenDocumentEvidence={(reference) => {
                 if (!reference.paperId || !reference.documentVersionId || !reference.anchor) return;
-                setDocumentEvidenceFocusIntent({
-                  paperId: reference.paperId,
-                  versionId: reference.documentVersionId,
-                  title: papers.find((paper) => paper.id === reference.paperId)?.title ?? "文档证据",
-                  anchor: reference.anchor,
-                  timestamp: Date.now(),
-                });
-                setLiteratureWorkspaceTab("library");
-                setActiveView("search");
+                openAgentReader({ paperId: reference.paperId, versionId: reference.documentVersionId,
+                  anchor: reference.anchor, citationSummary: reference.relationSummary });
+              }}
+              onOpenInstitutionEvidence={(reference) => {
+                if (!reference.institutionEvidence || piConversationLoading) return;
+                setAgentToolsKey(agentWorkspaceKey);
+                setAgentTools((value) => ({ ...openAgentTool(value, "institution"), institutionEvidence: structuredClone(reference.institutionEvidence) }));
               }}
               onOpenRunCenter={() => setActiveView("agent-runs")}
               onOpenPipeline={() => setActiveView("pipeline")}
@@ -2801,6 +3048,10 @@ export default function App() {
             agentConversationTurns={piConversationTurns}
             agentGenerating={piGenerating}
             agentError={piConversationError}
+            acquisitionOrigin={agentReadingOrigin}
+            institutionAcquisitionHandoff={institutionAcquisitionHandoff}
+            onInstitutionHandoffHandled={(nonce) => setInstitutionAcquisitionHandoff((value) => value?.nonce === nonce ? null : value)}
+            onOpenAcquiredDocument={openExistingAgentDocument}
             onAskEvidence={(prompt, readingContext) => void submitSideraPrompt({
               text: prompt,
               backgroundMode: "immersive",
@@ -2847,7 +3098,23 @@ export default function App() {
         )}
         {activeView === "hotspots" && settings && activeProject && <HotspotLibrary hotspots={hotspots} settings={settings} activeProject={activeProject} focusIntent={hotspotFocusIntent} onNavigate={setActiveView} onRefresh={refreshAll} onNotice={showNotice} />}
         {activeView === "reports" && <ReportLibrary reports={reports} papers={papers} settings={settings} activeProject={activeProject} onRefresh={refreshAll} onNotice={showNotice} />}
-        {activeView === "pipeline" && settings && activeProject && <PipelineView jobs={jobs} taskLogs={taskLogs} papers={papers} hotspots={hotspots} settings={settings} activeProject={activeProject} libraryMutationStatus={libraryMutationStatus} libraryStatus={libraryStatus} v20Snapshot={v20Snapshot} onNavigate={setActiveView} onRefresh={refreshAll} onNotice={showNotice} onSpatialStateChange={setPipelineSpatialState} />}
+        {activeView === "pipeline" && settings && activeProject && <PipelineView
+          key={galaxySessionCacheKey(settings.databaseDir, activeProject.id)}
+          jobs={jobs} taskLogs={taskLogs} papers={papers} hotspots={hotspots} settings={settings} activeProject={activeProject}
+          libraryMutationStatus={libraryMutationStatus} libraryStatus={libraryStatus} v20Snapshot={v20Snapshot}
+          modelingPreviewRuntime={modelingPreviewRuntime} galaxyBirthVisualState={galaxyBirthVisualState}
+          onLoadCommittedGalaxyPayload={(snapshotId) => loadExactCommittedGalaxyPayload(settings, activeProject, snapshotId)}
+          onOpenResultHotspot={(hotspotId) => {
+            setHotspotFocusIntent(hotspotId ? { hotspotId, timestamp: Date.now() } : null);
+            setActiveView("hotspots");
+          }}
+          onOpenResultPaper={(paper, snapshotId) => {
+            setSearchFocusIntent({ query: paper.title, field: paper.field, paperId: paper.id, timestamp: Date.now(),
+              exactResultPaper: { scope: { databaseDir: settings.databaseDir, projectId: activeProject.id, snapshotId }, paper } });
+            setLiteratureWorkspaceTab("library");
+            setActiveView("search");
+          }}
+          onNavigate={setActiveView} onRefresh={refreshAll} onNotice={showNotice} onSpatialStateChange={setPipelineSpatialState} />}
         {activeView === "logs" && settings && <LogsView taskLogs={taskLogs} allTaskLogs={allTaskLogs} projects={projects} activeProject={activeProject} papers={papers} settings={settings} onRefresh={refreshAll} onNotice={showNotice} />}
         {activeView === "health" && settings && <HealthView settings={settings} papers={papers} libraryStatus={libraryStatus} onNavigate={setActiveView} onRefresh={refreshAll} onNotice={showNotice} />}
         {activeView === "about" && <AboutView settings={settings} libraryStatus={libraryStatus} hotspots={hotspots} reports={reports} />}
@@ -3863,6 +4130,10 @@ function SearchWorkspace({
   agentConversationTurns,
   agentGenerating,
   agentError,
+  acquisitionOrigin,
+  institutionAcquisitionHandoff,
+  onInstitutionHandoffHandled,
+  onOpenAcquiredDocument,
   onAskEvidence,
   onStopEvidenceAnswer,
   onNavigate,
@@ -3906,6 +4177,10 @@ function SearchWorkspace({
   agentConversationTurns: SideraConversationTurn[];
   agentGenerating: boolean;
   agentError: string;
+  acquisitionOrigin: AgentReadingOrigin;
+  institutionAcquisitionHandoff: InstitutionAcquisitionHandoff | null;
+  onInstitutionHandoffHandled: (nonce: number) => void;
+  onOpenAcquiredDocument: (paperId: string, versionId: string, title: string) => void;
   onAskEvidence: (prompt: string, scope: SideraReadingContextScope) => void;
   onStopEvidenceAnswer: () => void;
   onNavigate: (view: ActiveView) => void;
@@ -3980,6 +4255,24 @@ function SearchWorkspace({
   const [importCommitResult, setImportCommitResult] = useState<SideraImportCommitResult | null>(null);
   const [importRollbackResult, setImportRollbackResult] = useState<SideraImportRollbackResult | null>(null);
   const [pendingLocalPdf, setPendingLocalPdf] = useState<{ filePath: string; fileName: string } | null>(null);
+  const [singleAcquisition, setSingleAcquisition] = useState<SinglePaperAcquisition | null>(null);
+  const singleAcquisitionRef = useRef<SinglePaperAcquisition | null>(null);
+  const acquisitionOriginRef = useRef(acquisitionOrigin);
+  acquisitionOriginRef.current = acquisitionOrigin;
+  const acquisitionNonce = useRef(0);
+  function updateSingleAcquisition(next: SinglePaperAcquisition) {
+    if (singleAcquisitionRef.current?.nonce !== next.nonce
+      || !singlePaperAcquisitionCurrent(singleAcquisitionRef.current, acquisitionOriginRef.current)) return;
+    singleAcquisitionRef.current = next;
+    setSingleAcquisition(next);
+  }
+  useEffect(() => {
+    if (singleAcquisitionRef.current && !singlePaperAcquisitionCurrent(singleAcquisitionRef.current, acquisitionOrigin)) {
+      singleAcquisitionRef.current = null;
+      setSingleAcquisition(null);
+    }
+  }, [acquisitionOrigin.workspaceKey, acquisitionOrigin.workspaceEpoch, acquisitionOrigin.conversationId, acquisitionOrigin.conversationRevision]);
+  useEffect(() => () => { singleAcquisitionRef.current = null; }, []);
   const [pendingLocalPdfVersionKind, setPendingLocalPdfVersionKind] = useState<SideraDocumentVersionKind>("user-import");
   const [pendingLocalPdfBusy, setPendingLocalPdfBusy] = useState(false);
   const [documentRefreshRevision, setDocumentRefreshRevision] = useState(0);
@@ -4052,7 +4345,14 @@ function SearchWorkspace({
       ].filter(Boolean),
     [libraryField, libraryQuery, librarySort, librarySource, libraryYear],
   );
-  const selectedPaper = visibleLibraryPapers.find((paper) => paper.id === selectedPaperId);
+  const exactResultPaper = resolveGalaxyResultPaperIntent(searchFocusIntent?.exactResultPaper,
+    settings.databaseDir, activeProject.id);
+  const [savedResultPaper, setSavedResultPaper] = useState<{ intent: SearchFocusIntent; paper: Paper } | null>(null);
+  const selectedPaper = visibleLibraryPapers.find((paper) => paper.id === selectedPaperId)
+    ?? (exactResultPaper?.id === selectedPaperId
+      ? savedResultPaper && savedResultPaper.intent === searchFocusIntent && savedResultPaper.paper.id === exactResultPaper.id
+        ? savedResultPaper.paper : exactResultPaper
+      : undefined);
   const reportPapers = useMemo(() => {
     if (selectedIds.length === 0) return [];
     if (selectedPapers.length > 0) return selectedPapers;
@@ -4270,8 +4570,13 @@ function SearchWorkspace({
     setLibraryQuery(searchFocusIntent.query);
     if (searchFocusIntent.field) setLibraryField(searchFocusIntent.field);
     setPendingFocusPaperId(searchFocusIntent.paperId ?? "");
+    if (exactResultPaper) {
+      setSelectedPaperId(exactResultPaper.id);
+      setPendingFocusPaperId("");
+      setLibrarySource("all"); setLibraryYear("all"); setLibraryField("all");
+    }
     setPage(1);
-  }, [searchFocusIntent]);
+  }, [searchFocusIntent, exactResultPaper]);
 
   useEffect(() => {
     if (activeWorkspaceTab !== "library") return;
@@ -4304,10 +4609,10 @@ function SearchWorkspace({
       }
       return;
     }
-    if (selectedPaperId && !visibleLibraryPapers.some((paper) => paper.id === selectedPaperId)) {
+    if (selectedPaperId && selectedPaperId !== exactResultPaper?.id && !visibleLibraryPapers.some((paper) => paper.id === selectedPaperId)) {
       setSelectedPaperId("");
     }
-  }, [pendingFocusPaperId, selectedPaperId, visibleLibraryPapers]);
+  }, [pendingFocusPaperId, selectedPaperId, visibleLibraryPapers, exactResultPaper]);
 
   useEffect(() => {
     paperListScrollRef.current?.scrollTo({ top: 0, behavior: "auto" });
@@ -4555,12 +4860,23 @@ function SearchWorkspace({
   async function createReviewBatchFromInstitutionSearch(
     snapshot: SideraResearchSearchSnapshot,
     candidateIds: string[],
+    single?: SinglePaperAcquisition,
   ) {
+    const stillCurrent = () => !single || (singleAcquisitionRef.current?.nonce === single.nonce
+      && singlePaperAcquisitionCurrent(singleAcquisitionRef.current, acquisitionOriginRef.current));
+    const rejectPreparation = (message: string) => {
+      if (single && stillCurrent()) updateSingleAcquisition({ ...single, phase: "failed", message });
+      onNotice(message, "error");
+    };
     if (candidateIds.length === 0) {
-      onNotice("请至少选择一条论文候选。", "info");
+      rejectPreparation("请至少选择一条论文候选；本次未创建审查批次。");
       return;
     }
     const selectedCandidates = snapshot.candidates.filter((candidate) => candidateIds.includes(candidate.id));
+    if (single && (candidateIds.length !== 1 || selectedCandidates.length !== 1)) {
+      rejectPreparation("单篇候选在当前检索结果中缺失或不唯一；本次未创建审查批次。");
+      return;
+    }
     const selectedSourceIds = new Set(selectedCandidates.flatMap((candidate) => candidate.sourceIds));
     const producerVersions = new Set(
       selectedCandidates.flatMap((candidate) => candidate.producerVersions ?? []),
@@ -4573,20 +4889,25 @@ function SearchWorkspace({
         });
     }
     if (producerVersions.size !== 1) {
-      onNotice("所选候选来自不同或未确认的生产适配器，不能合并为一个审查批次。", "error");
+      rejectPreparation("所选候选来自不同或未确认的生产适配器，不能合并为一个审查批次。");
       return;
     }
     const connectorVersion = Array.from(producerVersions)[0];
     setImportReviewBusy("正在保存机构检索候选并比对身份...");
     try {
-      const batch = await createImportReviewBatchFromSearch({
-        databaseDir: settings.databaseDir,
-        projectId: activeProject.id,
+      const request = createImportReviewBatchFromSearch({
+        databaseDir: single?.databaseDir ?? settings.databaseDir,
+        projectId: single?.projectId ?? activeProject.id,
         searchId: snapshot.taskId,
         generation: snapshot.epoch,
         connectorVersion,
         candidateIds,
+        ...(single ? { requireIsolatedLibrary: true } : {}),
+        ...(single?.institutionOwner ? { owner: single.institutionOwner, evidenceId: single.institutionEvidenceId } : {}),
       });
+      const batch = single ? await boundedAcquisitionOperation(request) : await request;
+      if (!stillCurrent()) return;
+      if (single) updateSingleAcquisition(singlePaperReviewReady(single, batch));
       setActiveImportReviewBatch(batch);
       setImportReviewBatches((current) => [
         { ...batch, candidates: [] },
@@ -4595,13 +4916,46 @@ function SearchWorkspace({
       setWorkspaceTab("ingest");
       onNotice(`已将 ${candidateIds.length} 条机构候选加入导入审查；主论文库尚未写入。`, "success");
     } catch (error) {
+      if (!stillCurrent()) return;
+      if (single) updateSingleAcquisition({ ...single, phase: "failed", message: `单篇审查准备失败：${error instanceof Error ? error.message : String(error)}。未自动提交题录或下载。` });
       onNotice(error instanceof Error ? error.message : "机构检索候选加入审查失败。", "error");
     } finally {
-      setImportReviewBusy("");
+      if (!single || !singleAcquisitionRef.current || singleAcquisitionRef.current.nonce === single.nonce) setImportReviewBusy("");
     }
   }
 
+  async function beginSinglePaperAcquisition(snapshot: SideraResearchSearchSnapshot, candidate: SideraNormalizedCandidateDraft, handoff?: InstitutionAcquisitionHandoff) {
+    if (importReviewBusy || (singleAcquisitionRef.current && !["attached", "failed", "cancelled"].includes(singleAcquisitionRef.current.phase))) {
+      onNotice("请先完成或取消当前单篇准备，一次只处理一篇论文。", "info"); return;
+    }
+    let intent: SinglePaperAcquisition;
+    try { intent = createSinglePaperAcquisition(acquisitionOriginRef.current, libraryStatus?.databaseDir || settings.databaseDir, activeProject.id, snapshot, candidate, ++acquisitionNonce.current); }
+    catch (error) { onNotice(error instanceof Error ? error.message : String(error), "error"); return; }
+    if (handoff) intent = { ...intent, institutionOwner: { ...handoff.owner }, institutionEvidenceId: handoff.evidenceId };
+    singleAcquisitionRef.current = intent; setSingleAcquisition(intent);
+    try {
+      await boundedAcquisitionOperation(checkSingleFullTextLibrary(intent.databaseDir));
+      if (singleAcquisitionRef.current?.nonce !== intent.nonce || !singlePaperAcquisitionCurrent(singleAcquisitionRef.current, acquisitionOriginRef.current)) return;
+      await createReviewBatchFromInstitutionSearch(snapshot, [candidate.id], intent);
+    } catch (error) {
+      updateSingleAcquisition({ ...intent, phase: "failed", message: `无法准备单篇全文：${error instanceof Error ? error.message : String(error)}。本轮仅允许隔离开发库，不写入正式库。` });
+    }
+  }
+
+  const consumedInstitutionHandoff = useRef(0);
+  useEffect(() => {
+    if (!institutionAcquisitionHandoff || institutionAcquisitionHandoff.nonce <= consumedInstitutionHandoff.current) return;
+    const handoff = institutionAcquisitionHandoff;
+    consumedInstitutionHandoff.current = handoff.nonce;
+    onInstitutionHandoffHandled(handoff.nonce);
+    if (!readingOriginsEqual(handoff.origin, acquisitionOriginRef.current)
+      || handoff.owner.projectId !== activeProject.id) return;
+    void beginSinglePaperAcquisition(handoff.snapshot, handoff.candidate, handoff);
+  }, [institutionAcquisitionHandoff]);
+
   async function openReviewBatch(batchId: string) {
+    const pending = singleAcquisitionRef.current;
+    if (pending && pending.batchId !== batchId) updateSingleAcquisition({ ...pending, phase: "cancelled", message: "已切换审查批次，本次单篇准备失效。" });
     setImportReviewBusy("正在恢复审查批次...");
     try {
       const batch = await openImportReviewBatch({
@@ -4627,6 +4981,8 @@ function SearchWorkspace({
         projectId: activeProject.id,
         batchId: activeImportReviewBatch.id,
       });
+      const pending = singleAcquisitionRef.current;
+      if (pending) updateSingleAcquisition({ ...pending, phase: "cancelled", message: "已复制为另一审查批次，本次单篇准备失效。" });
       setActiveImportReviewBatch(batch);
       await refreshImportReviewBatches(batch.id);
       setImportCommitPreview(null);
@@ -4692,6 +5048,8 @@ function SearchWorkspace({
         projectId: activeProject.id,
         batchId: activeImportReviewBatch.id,
       });
+      const pending = singleAcquisitionRef.current;
+      if (pending?.batchId === activeImportReviewBatch.id) updateSingleAcquisition({ ...pending, phase: "cancelled", message: "审查已取消，本次全文准备结束；不会启动下载。" });
       await refreshImportReviewBatches();
       setImportCommitPreview(null);
       setImportCommitStatus(null);
@@ -4915,30 +5273,43 @@ function SearchWorkspace({
       onNotice("当前预览仍有待处理或身份漂移项，不能正式提交。无效候选必须明确跳过。", "error");
       return;
     }
+    const single = singleAcquisitionRef.current?.phase === "review"
+      && singleAcquisitionRef.current.batchId === activeImportReviewBatch.id ? singleAcquisitionRef.current : null;
     const confirmed = await confirmDesktopAction(
       importCommitPreview.counts.changedCount === 0
         ? "确认关闭这个全跳过审查批次？本次操作不会新增或合并论文，也不会修改主论文库 revision。"
-        : `确认将 ${importCommitPreview.counts.changedCount} 条已审查决定一次性提交到主论文库？提交后不会自动运行热点建模。`,
+        : single ? "确认将这一篇已审查题录提交到隔离开发库？正式论文库不变，不自动下载或建模。"
+          : `确认将 ${importCommitPreview.counts.changedCount} 条已审查决定一次性提交到主论文库？提交后不会自动运行热点建模。`,
       importCommitPreview.counts.changedCount === 0 ? "确认全跳过并关闭批次" : "确认正式提交题录",
     );
     if (!confirmed) return;
-    setImportReviewBusy("正在以单一事务写入主论文库...");
+    if (single && (singleAcquisitionRef.current?.nonce !== single.nonce
+      || !singlePaperAcquisitionCurrent(singleAcquisitionRef.current, acquisitionOriginRef.current))) return;
+    setImportReviewBusy(single ? "正在以单一事务写入隔离开发库..." : "正在以单一事务写入主论文库...");
     try {
       const clientCommitId = importCommitClientIdRef.current?.previewId === importCommitPreview.previewId
         ? importCommitClientIdRef.current.clientCommitId
         : globalThis.crypto?.randomUUID?.()
           ?? `commit-${Date.now()}-${Math.random().toString(16).slice(2)}`;
       importCommitClientIdRef.current = { previewId: importCommitPreview.previewId, clientCommitId };
-      const result = await executeImportReviewCommit({
-        databaseDir: settings.databaseDir,
-        projectId: activeProject.id,
+      const request = executeImportReviewCommit({
+        databaseDir: single?.databaseDir ?? settings.databaseDir,
+        projectId: single?.projectId ?? activeProject.id,
         batchId: activeImportReviewBatch.id,
         previewId: importCommitPreview.previewId,
         previewHash: importCommitPreview.previewHash,
         batchVersion: importCommitPreview.batchVersion,
         expectedRevision: importCommitPreview.expectedRevision,
         clientCommitId,
+        ...(single ? { requireIsolatedLibrary: true } : {}),
       });
+      const result = single ? await boundedAcquisitionOperation(request) : await request;
+      if (single && (singleAcquisitionRef.current?.nonce !== single.nonce
+        || !singlePaperAcquisitionCurrent(singleAcquisitionRef.current, acquisitionOriginRef.current))) return;
+      if (single && singleAcquisitionRef.current?.nonce === single.nonce
+        && singlePaperAcquisitionCurrent(singleAcquisitionRef.current, acquisitionOriginRef.current)) {
+        updateSingleAcquisition(singlePaperReviewCommitted(single, result));
+      }
       setImportCommitResult(result);
       setImportCommitPreview(null);
       importCommitClientIdRef.current = null;
@@ -4959,6 +5330,10 @@ function SearchWorkspace({
       }
     } catch (error) {
       const failureMessage = error instanceof Error ? error.message : "题录正式提交失败。";
+      if (single && (singleAcquisitionRef.current?.nonce !== single.nonce
+        || !singlePaperAcquisitionCurrent(singleAcquisitionRef.current, acquisitionOriginRef.current))) return;
+      if (single) updateSingleAcquisition({ ...single, phase: "failed", message: `${failureMessage}。如账本已提交，题录仍保留；未取得精确返回身份，本次不继续下载或猜测关联。` });
+      if (single) { onNotice(`${failureMessage}；请重新打开审查批次核对提交历史，不自动重试。`, "error"); return; }
       try {
         const reconciled = await getImportReviewCommitStatus({
           databaseDir: settings.databaseDir,
@@ -5009,6 +5384,8 @@ function SearchWorkspace({
         expectedRevision: entry.afterRevision,
         clientRollbackId,
       });
+      const pending = singleAcquisitionRef.current;
+      if (pending?.batchId === entry.batchId && result.status === "rolled-back") updateSingleAcquisition({ ...pending, phase: "cancelled", message: "题录提交已回滚，本次全文准备失效；暂存下载仍保留。" });
       setImportRollbackResult(result);
       if (result.rollbackConflicts.length > 0 || result.status === "blocked") {
         onNotice("回滚被后续修改阻止；主论文库未被强制覆盖，请查看冲突详情。", "error");
@@ -5565,6 +5942,24 @@ function SearchWorkspace({
         ))}
       </nav>
 
+      {singleAcquisition && <InstitutionSinglePaperAcquisition key={singleAcquisition.nonce}
+        intent={singleAcquisition} origin={acquisitionOrigin} onChange={updateSingleAcquisition}
+        validatePdf={documentReaderComposition.validateStagedPdf}
+        onOpenSource={async () => {
+          const pending = singleAcquisitionRef.current;
+          if (!pending?.paperId || !pending.sourceRecordId || !singlePaperAcquisitionCurrent(pending, acquisitionOriginRef.current)) return;
+          setWorkspaceTab("institution");
+          await openInstitutionPaperSource({ databaseDir: pending.databaseDir, projectId: pending.projectId,
+            paperId: pending.paperId, sourceRecordId: pending.sourceRecordId });
+          if (singleAcquisitionRef.current?.nonce === pending.nonce && singlePaperAcquisitionCurrent(singleAcquisitionRef.current, acquisitionOriginRef.current))
+            onInstitutionBrowserPresentationChange("split");
+        }}
+        onRead={(paperId, versionId, title) => {
+          const pending = singleAcquisitionRef.current;
+          if (pending?.phase === "attached" && pending.paperId === paperId && pending.versionId === versionId
+            && singlePaperAcquisitionCurrent(pending, acquisitionOriginRef.current)) onOpenAcquiredDocument(paperId, versionId, title);
+        }} />}
+
       {activeWorkspaceTab === "institution" && (
         <InstitutionResourceWorkspace
           session={institutionSession}
@@ -5581,6 +5976,7 @@ function SearchWorkspace({
           onStopResearchSearch={onStopResearchSearch}
           onBrowserPresentationChange={onInstitutionBrowserPresentationChange}
           onCreateReviewBatch={createReviewBatchFromInstitutionSearch}
+          onAcquireSinglePaper={beginSinglePaperAcquisition}
           onNotice={onNotice}
         />
       )}
@@ -5942,6 +6338,9 @@ function SearchWorkspace({
                 onSave={async (paper) => {
                   try {
                     await upsertPaperLibrary(settings.databaseDir, activeProject.id, [paper]);
+                    if (searchFocusIntent && paper.id === exactResultPaper?.id) {
+                      setSavedResultPaper({ intent: searchFocusIntent, paper });
+                    }
                     await loadLibraryPage({ force: true });
                     await onRefresh();
                     onNotice("文献详情已保存。");
@@ -5962,6 +6361,7 @@ function SearchWorkspace({
                     versionId,
                     title: selectedPaper.title,
                   })}
+                  onReadInAgent={(versionId) => onOpenAcquiredDocument(selectedPaper.id, versionId, selectedPaper.title)}
                   onInstitutionSourceOpened={() => {
                     setWorkspaceTab("institution");
                     onInstitutionBrowserPresentationChange("split");
@@ -6152,6 +6552,7 @@ function InstitutionResourceWorkspace({
   onStopResearchSearch,
   onBrowserPresentationChange,
   onCreateReviewBatch,
+  onAcquireSinglePaper,
   onNotice,
 }: {
   session: SideraInstitutionSessionState | null;
@@ -6176,6 +6577,7 @@ function InstitutionResourceWorkspace({
     snapshot: SideraResearchSearchSnapshot,
     candidateIds: string[],
   ) => Promise<void>;
+  onAcquireSinglePaper: (snapshot: SideraResearchSearchSnapshot, candidate: SideraNormalizedCandidateDraft) => Promise<void>;
   onNotice: AppNoticeHandler;
 }) {
   type InstitutionWorkspaceMode = SideraInstitutionSearchSource | "database-direct";
@@ -6700,6 +7102,9 @@ function InstitutionResourceWorkspace({
           target,
           mode,
         });
+        if (target === "record") {
+          onNotice("已打开官方记录网页，仍需核对题名、DOI 与摘要；打开网页不等于核对成功或全文可用。", "info");
+        }
         setBrowserState(await getSideraInstitutionBrowserState());
         void setBrowserPresentation("split");
         return;
@@ -7523,6 +7928,10 @@ function InstitutionResourceWorkspace({
               onStop={() => void stopInstitutionSearch()}
               onRetry={() => void runInstitutionSearch("retry")}
               onAddToReview={() => void addSelectedResearchCandidatesToReview()}
+              onAcquireSinglePaper={(candidate) => {
+                const snapshot = researchSearchState?.displayedSnapshot;
+                if (snapshot) void onAcquireSinglePaper(snapshot, candidate);
+              }}
               onOpen={(candidate, target) => void openRawResult(
                 target === "full-text"
                   ? candidate.fullTextLocator ?? candidate.detailLocator ?? candidate.id
@@ -7599,7 +8008,7 @@ function InstitutionResourceWorkspace({
                   <div className="institution-result-item__footer">
                     <span>{item.doi ? `DOI ${item.doi}` : item.availability || "馆藏状态待原始记录确认"}</span>
                     <div>
-                      <button type="button" onClick={() => void openRawResult(item.detailLocator)}>查看原始记录</button>
+                      <InstitutionRecordNavigationAction locator={item.detailLocator} onOpen={() => void openRawResult(item.detailLocator)} label="查看原始记录" />
                     </div>
                   </div>
                 </article>
@@ -7653,6 +8062,7 @@ function ResearchSearchNativeResults({
   onStop,
   onRetry,
   onAddToReview,
+  onAcquireSinglePaper,
   onOpen,
 }: {
   state: SideraResearchSearchState | null;
@@ -7663,6 +8073,7 @@ function ResearchSearchNativeResults({
   onStop: () => void;
   onRetry: () => void;
   onAddToReview: () => void;
+  onAcquireSinglePaper: (candidate: SideraNormalizedCandidateDraft) => void;
   onOpen: (candidate: SideraNormalizedCandidateDraft, target: "record" | "full-text") => void;
 }) {
   const snapshot = state?.displayedSnapshot ?? null;
@@ -7911,7 +8322,8 @@ function ResearchSearchNativeResults({
                 <div className="institution-result-item__footer">
                   <span>{candidate.doi ? `DOI ${candidate.doi}` : institutionFullTextStatusLabel(candidate.fullTextStatus)}</span>
                   <div>
-                    {candidate.detailLocator ? <button type="button" onClick={() => onOpen(candidate, "record")}>核对原始记录</button> : null}
+                    <InstitutionRecordNavigationAction locator={candidate.detailLocator} onOpen={() => onOpen(candidate, "record")} />
+                    <button type="button" disabled={busy || !candidate.detailLocator} onClick={() => onAcquireSinglePaper(candidate)}>获取单篇全文</button>
                     {candidate.fullTextLocator ? (
                       <button type="button" onClick={() => onOpen(candidate, "full-text")}>
                         查看全文入口 · {institutionFullTextRouteLabel(candidate.fullTextRoute)}
@@ -9809,7 +10221,9 @@ function GalaxyView({
                 <GalaxyDiagnosticMetric label="代表载体 / 主星退出边距" value={`${(galaxyPerformance.systemPaperRepresentativeCarrierRatio * 100).toFixed(1)}% / ${galaxyPerformance.systemPaperEndpointStarExitMarginPx.toFixed(1)} px`} />
                 <GalaxyDiagnosticMetric label="终点候选 / 方向偏转 / 拒绝" value={`${galaxyPerformance.systemPaperEndpointCandidateCount} / ${galaxyPerformance.systemPaperEndpointDirectionDeviationDegrees.toFixed(1)}° / ${galaxyPerformance.systemPaperEndpointCompositionRejected ? "是" : "否"}`} />
                 <GalaxyDiagnosticMetric label="邻域 / 远景亮度" value={`${Math.round(galaxyPerformance.systemPaperFocusNeighborBrightness * 100)}% / ${Math.round(galaxyPerformance.systemPaperFocusContextBrightness * 100)}%${galaxyPerformance.systemPaperFocusCanceled ? " · 已取消" : ""}`} />
-                <GalaxyDiagnosticMetric label="论文阅读空间" value={`${galaxyPaperInspectionModeLabel(galaxyPerformance.systemPaperInspectionMode)} / ${galaxyPerformance.systemPaperInspectionVisualType === "energy-core" ? "能量光核" : galaxyPerformance.systemPaperInspectionVisualType === "data-sphere" ? "数据球" : "未建立"} / ${Math.round(galaxyPerformance.systemPaperInspectionBlend * 100)}%`} />
+                <GalaxyDiagnosticMetric label="论文阅读空间" value={`${galaxyPaperInspectionModeLabel(galaxyPerformance.systemPaperInspectionMode)} / ${galaxyPerformance.systemPaperInspectionVisualType === "paper03-star" ? "Paper03" : galaxyPerformance.systemPaperInspectionVisualType === "energy-core" ? "能量光核" : galaxyPerformance.systemPaperInspectionVisualType === "data-sphere" ? "数据球" : "未建立"} / ${Math.round(galaxyPerformance.systemPaperInspectionBlend * 100)}%`} />
+                <GalaxyDiagnosticMetric label="Blender R0 / 资产状态" value={`${galaxyPerformance.detailedAssets.mode} / ${galaxyPerformance.detailedAssets.paperStatus} / ${galaxyPerformance.detailedAssets.solarStatus}`} />
+                <GalaxyDiagnosticMetric label="Blender R0 / 加载耗时" value={`${formatPerformanceMs(galaxyPerformance.detailedAssets.paperLoadMs)} / ${formatPerformanceMs(galaxyPerformance.detailedAssets.solarLoadMs)}`} />
                 <GalaxyDiagnosticMetric label="停靠 / 球面 / 批次" value={`${Math.round(galaxyPerformance.systemPaperInspectionDockBlend * 100)}% / ${galaxyPerformance.systemPaperInspectionDiameter > 0 ? `${galaxyPerformance.systemPaperInspectionDiameter.toFixed(1)} px` : "-"} / ${galaxyPerformance.systemPaperInspectionDrawCalls}`} />
                 <GalaxyDiagnosticMetric label="详情面板 / 进度" value={`${galaxyPerformance.systemPaperPanelState === "hidden" ? "隐藏" : galaxyPerformance.systemPaperPanelState === "staged" ? "待显现" : galaxyPerformance.systemPaperPanelState === "entering" ? "进入" : galaxyPerformance.systemPaperPanelState === "visible" ? "可见" : "退出"} / ${Math.round(galaxyPerformance.systemPaperPanelProgress * 100)}%`} />
                 <GalaxyDiagnosticMetric label="面板标题 / 正文" value={`${Math.round(galaxyPerformance.systemPaperPanelHeaderProgress * 100)}% / ${Math.round(galaxyPerformance.systemPaperPanelBodyProgress * 100)}%`} />
@@ -9871,6 +10285,12 @@ function GalaxyView({
                 farBackgroundPayload={app17Payload?.ready ? app17Payload : app17FilteredPayload}
                 selectedId={activeSelectedId}
                 visualMode={visualMode}
+                detailedAssetMode={resolveGalaxyDetailedAssetMode(
+                  import.meta.env.DEV
+                    ? new URLSearchParams(window.location.search).get("galaxy-assets")
+                    : null,
+                  GALAXY_SHARED_CLOSEUP_ASSET_MODE,
+                )}
                 reviewCameraPreset={visualReviewIntent?.preset}
                 initialCameraPose={galaxyCameraPose}
                 onCameraPoseChange={setGalaxyCameraPose}
@@ -10489,6 +10909,11 @@ function formatGalaxyPerformanceSummary(snapshot: GalaxyPerformanceSnapshot, evi
     `Draw calls/渲染点: ${snapshot.drawCalls} / ${snapshot.renderedPoints}`,
     `论文点/热点: ${snapshot.paperCount} / ${snapshot.hotspotCount}`,
     `Geometry/Texture: ${snapshot.geometries} / ${snapshot.textures}`,
+    `Blender R0 模式/论文/中心星: ${snapshot.detailedAssets.mode} / ${snapshot.detailedAssets.paperStatus} / ${snapshot.detailedAssets.solarStatus}`,
+    `Blender R0 加载 Paper/Solar: ${formatPerformanceMs(snapshot.detailedAssets.paperLoadMs)} / ${formatPerformanceMs(snapshot.detailedAssets.solarLoadMs)}`,
+    `Blender R0 所有者 Paper/Solar: ${snapshot.detailedAssets.paperOwnerId || "-"} / ${snapshot.detailedAssets.solarOwnerId || "-"}`,
+    `Blender R0 Draw/Bloom/资源增量: ${snapshot.detailedAssets.paperDrawCalls + snapshot.detailedAssets.solarDrawCalls} / ${snapshot.detailedAssets.paperBloomDrawCalls + snapshot.detailedAssets.solarBloomDrawCalls} / G${snapshot.detailedAssets.geometryDelta} T${snapshot.detailedAssets.textureDelta}`,
+    `Blender R0 回退: ${snapshot.detailedAssets.fallbackReason || "无"}`,
     `画布/基础DPR/Bloom DPR: ${snapshot.width}×${snapshot.height} / ${snapshot.pixelRatio.toFixed(2)} / ${snapshot.bloomBufferPixelRatio.toFixed(2)}`,
     `投影倍率: ${snapshot.projectionZoom.toFixed(2)}×`,
     `深空源 球壳/视野估算: ${snapshot.environmentStarCount} / ${snapshot.environmentVisibleStarEstimate}`,
@@ -11750,6 +12175,11 @@ function PipelineView({
   libraryMutationStatus,
   libraryStatus,
   v20Snapshot,
+  modelingPreviewRuntime,
+  galaxyBirthVisualState,
+  onLoadCommittedGalaxyPayload,
+  onOpenResultHotspot,
+  onOpenResultPaper,
   onNavigate,
   onRefresh,
   onNotice,
@@ -11764,6 +12194,11 @@ function PipelineView({
   libraryMutationStatus: LibraryMutationStatus | null;
   libraryStatus: PaperLibraryStatus | null;
   v20Snapshot: V20HotspotSnapshot | null;
+  modelingPreviewRuntime: UseModelingPreviewRuntimeResult;
+  galaxyBirthVisualState: GalaxyBirthVisualStateV1 | null;
+  onLoadCommittedGalaxyPayload: (snapshotId: string) => Promise<App17GalaxyPayload>;
+  onOpenResultHotspot: (hotspotId: string) => void;
+  onOpenResultPaper: (paper: Paper, snapshotId: string) => void;
   onNavigate: (view: ActiveView) => void;
   onRefresh: () => Promise<void>;
   onNotice: AppNoticeHandler;
@@ -11771,11 +12206,47 @@ function PipelineView({
 }) {
   const [busyStage, setBusyStage] = useState<string>("");
   const [semanticModeling, setSemanticModeling] = useState<SemanticModelingStatus | null>(null);
-  const [modelingPreview, setModelingPreview] = useState<SemanticModelingPreviewSnapshotV1 | null>(null);
-  const [modelingPreviewRecovered, setModelingPreviewRecovered] = useState(false);
+  const [birthMotionPaused, setBirthMotionPaused] = useState(false);
+  const [birthObserverExpanded, setBirthObserverExpanded] = useState(false);
+  const [birthObserverFramingMode, setBirthObserverFramingMode] = useState<"auto" | "global" | "primary">("auto");
+  const [birthCameraFitNonce, setBirthCameraFitNonce] = useState(0);
+  const [birthSkipNonce, setBirthSkipNonce] = useState(0);
+  const [birthHandoffPayload, setBirthHandoffPayload] = useState<App17GalaxyPayload | null>(null);
+  const [birthHandoffError, setBirthHandoffError] = useState("");
+  const [birthHandoffLoading, setBirthHandoffLoading] = useState(false);
+  const [birthHandoffRetryNonce, setBirthHandoffRetryNonce] = useState(0);
+  const [birthCanvasDiagnostics, setBirthCanvasDiagnostics] = useState<GalaxyBirthObserverDiagnostics | null>(null);
+  const [birthReviewFrameIndex, setBirthReviewFrameIndex] = useState(0);
+  const [resultBrowserIntent, setResultBrowserIntent] = useState<"auto" | "open" | "observe">("auto");
+  const birthHandoffTokenRef = useRef(0);
+  const birthObserverRef = useRef<HTMLElement | null>(null);
+  const birthExpandButtonRef = useRef<HTMLButtonElement | null>(null);
+  const birthAutoExpandRef = useRef<GalaxyBirthAutoExpandState>(createGalaxyBirthAutoExpandState());
+  const birthMountRef = useRef<{ runKey: string; mode: "live-run" | "hydrate-latest" } | null>(null);
   const semanticModelingRequest = useRef(0);
-  const modelingPreviewRef = useRef<SemanticModelingPreviewSnapshotV1 | null>(null);
-  const modelingPreviewTimer = useRef(0);
+  const modelingPreview = modelingPreviewRuntime.snapshot;
+  const modelingPreviewRecovered = modelingPreviewRuntime.recoveredFromBackend;
+  const birthReviewEnabled = import.meta.env.DEV
+    && typeof window !== "undefined"
+    && new URLSearchParams(window.location.search).get("galaxy-birth-review") === "1";
+  const birthReviewFrames = useMemo(
+    () => birthReviewEnabled ? createGalaxyBirthDevelopmentReviewFrames() : [],
+    [birthReviewEnabled],
+  );
+  const effectiveGalaxyBirthVisualState = galaxyBirthVisualState
+    ?? (birthReviewEnabled ? birthReviewFrames[birthReviewFrameIndex] ?? birthReviewFrames[0] ?? null : null);
+  const birthRunIdentity = effectiveGalaxyBirthVisualState
+    ? galaxyBirthRunKey(effectiveGalaxyBirthVisualState.runKey)
+    : "";
+  // A query is not a playback reset. Only a newly mounted view without a local
+  // start intent hydrates; subsequent runs in this mounted view play normally.
+  if (birthRunIdentity && birthMountRef.current?.runKey !== birthRunIdentity) {
+    birthMountRef.current = {
+      runKey: birthRunIdentity,
+      mode: birthReviewEnabled || birthAutoExpandRef.current.phase === "armed" || birthMountRef.current
+        ? "live-run" : "hydrate-latest",
+    };
+  }
   const hotspotQuality = useMemo(() => buildHotspotQualitySummary(hotspots), [hotspots]);
   const paperCount = libraryStatus?.paperCount ?? papers.length;
   const modeledHotspotCount = hotspots.filter((hotspot) => (
@@ -11810,6 +12281,14 @@ function PipelineView({
     [taskLogs],
   );
   const anyStageRunning = Boolean(busyStage) || cleanState === "running" || clusterState === "running";
+  const resultSnapshotId = !birthReviewEnabled && v20Snapshot?.projectId === activeProject.id
+    && analysisProgress.snapshotCurrent ? v20Snapshot.activeSnapshotId : "";
+  const showResultBrowser = shouldShowGalaxyResultBrowser({
+    intent: resultBrowserIntent, snapshotId: resultSnapshotId, stageRunning: anyStageRunning,
+    terminalUncommitted: Boolean(effectiveGalaxyBirthVisualState?.terminal && !effectiveGalaxyBirthVisualState.handoffReady),
+    liveRunKey: birthMountRef.current?.mode === "live-run" ? birthRunIdentity : undefined,
+    settledRunKey: birthCanvasDiagnostics?.handoffState === "complete" ? birthCanvasDiagnostics.runKey : undefined,
+  });
   const currentJob = currentStepId === "clean" ? cleanJob : currentStepId === "cluster" ? clusterJob : undefined;
   const currentState: PipelineStepState = currentStepId === "prepare"
     ? (paperCount > 0 ? "done" : "pending")
@@ -11818,71 +12297,6 @@ function PipelineView({
       : currentStepId === "cluster"
         ? clusterState
         : (hasModeledHotspotResult ? "done" : "pending");
-
-  useEffect(() => {
-    if (!isDesktopRuntime()) return;
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    modelingPreviewRef.current = null;
-    setModelingPreview(null);
-    setModelingPreviewRecovered(false);
-    const publish = (immediate = false) => {
-      if (immediate) {
-        window.clearTimeout(modelingPreviewTimer.current);
-        modelingPreviewTimer.current = 0;
-        setModelingPreview(modelingPreviewRef.current);
-        return;
-      }
-      if (modelingPreviewTimer.current) return;
-      modelingPreviewTimer.current = window.setTimeout(() => {
-        modelingPreviewTimer.current = 0;
-        if (!disposed) setModelingPreview(modelingPreviewRef.current);
-      }, MODELING_PREVIEW_UI_THROTTLE_MS);
-    };
-    const recover = async (markRecovered: boolean) => {
-      const snapshot = await getSemanticModelingPreview(settings.databaseDir, activeProject.id);
-      if (disposed || !snapshot) return;
-      modelingPreviewRef.current = selectNewerModelingPreview(modelingPreviewRef.current, snapshot);
-      setModelingPreviewRecovered(markRecovered && !isTerminalModelingPreview(snapshot));
-      publish(true);
-    };
-    void listenSemanticModelingPreview((event) => {
-      if (disposed || event.projectId !== activeProject.id) return;
-      if (event.kind === "start") {
-        setModelingPreviewRecovered(false);
-        void recover(false).catch(() => undefined);
-        return;
-      }
-      const current = modelingPreviewRef.current;
-      if (needsModelingPreviewRecovery(current, event)) {
-        void recover(true).catch(() => undefined);
-      }
-      if (!current || event.databaseIdentity !== current.databaseIdentity) return;
-      modelingPreviewRef.current = reduceModelingPreview(current, event);
-      publish(event.kind === "commit" || event.kind === "cancelled" || event.kind === "failed");
-    }).then((dispose) => {
-      if (disposed) dispose();
-      else {
-        unlisten = dispose;
-        // Subscribe first so events cannot slip between the initial query and listener.
-        void recover(true).catch(() => undefined);
-      }
-    }).catch(() => undefined);
-    // A lost terminal event has no later sequence to reveal the gap. Query while
-    // running (or awaiting start); terminal previews stop this recovery polling.
-    const recoveryTimer = window.setInterval(() => {
-      if (!disposed && !isTerminalModelingPreview(modelingPreviewRef.current)) {
-        void recover(true).catch(() => undefined);
-      }
-    }, 2000);
-    return () => {
-      disposed = true;
-      unlisten?.();
-      window.clearInterval(recoveryTimer);
-      window.clearTimeout(modelingPreviewTimer.current);
-      modelingPreviewTimer.current = 0;
-    };
-  }, [activeProject.id, settings.databaseDir]);
 
   useEffect(() => {
     if (!isDesktopRuntime() || (clusterState !== "running" && busyStage !== "cluster")) {
@@ -11947,6 +12361,93 @@ function PipelineView({
         interrupted: "已中断",
       } as Record<string, string>)[modelingPreview.status] ?? modelingPreview.status
     : "";
+  const modelingPreviewRecoveryLabel = ({
+    subscribing: "正在连接",
+    live: "实时事件",
+    recovering: "正在恢复",
+    recovered: "权威快照",
+    error: "恢复受限",
+    disposed: "未启用",
+  } as Record<UseModelingPreviewRuntimeResult["recoveryState"], string>)[modelingPreviewRuntime.recoveryState];
+
+  function dismissBirthObserver() {
+    setBirthObserverExpanded(false);
+    birthAutoExpandRef.current = dismissGalaxyBirthAutoExpand(
+      birthAutoExpandRef.current,
+      birthRunIdentity,
+    );
+  }
+
+  function toggleBirthObserverExpanded() {
+    if (birthObserverExpanded) {
+      dismissBirthObserver();
+      return;
+    }
+    setBirthObserverExpanded(true);
+  }
+
+  useEffect(() => {
+    birthHandoffTokenRef.current += 1;
+    setBirthMotionPaused(false);
+    setBirthObserverFramingMode("auto");
+    const autoExpand = observeGalaxyBirthRun(birthAutoExpandRef.current, birthRunIdentity);
+    birthAutoExpandRef.current = autoExpand.state;
+    if (autoExpand.shouldExpand) {
+      setBirthObserverExpanded(true);
+    } else if (autoExpand.shouldCollapse) {
+      setBirthObserverExpanded(false);
+    }
+    setBirthHandoffPayload(null);
+    setBirthHandoffError("");
+    setBirthHandoffLoading(false);
+    setBirthCanvasDiagnostics(null);
+    setBirthSkipNonce(0);
+  }, [birthRunIdentity]);
+
+  useEffect(() => {
+    if (!birthObserverExpanded) return undefined;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    birthObserverRef.current?.focus({ preventScroll: true });
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      dismissBirthObserver();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.body.style.overflow = previousOverflow;
+      window.requestAnimationFrame(() => birthExpandButtonRef.current?.focus({ preventScroll: true }));
+    };
+  }, [birthObserverExpanded]);
+
+  useEffect(() => {
+    const snapshotId = effectiveGalaxyBirthVisualState?.snapshotId;
+    if (showResultBrowser || birthReviewEnabled || !effectiveGalaxyBirthVisualState?.handoffReady || !snapshotId) return undefined;
+    const token = birthHandoffTokenRef.current + 1;
+    birthHandoffTokenRef.current = token;
+    let disposed = false;
+    setBirthHandoffLoading(true);
+    setBirthHandoffError("");
+    void onLoadCommittedGalaxyPayload(snapshotId).then((payload) => {
+      if (disposed || birthHandoffTokenRef.current !== token) return;
+      if (payload.snapshotId !== snapshotId) {
+        throw new Error(`正式载荷快照不匹配：期望 ${snapshotId}，实际 ${payload.snapshotId ?? "缺失"}。`);
+      }
+      setBirthHandoffPayload(payload);
+      setBirthHandoffLoading(false);
+    }).catch((error) => {
+      if (disposed || birthHandoffTokenRef.current !== token) return;
+      setBirthHandoffPayload(null);
+      setBirthHandoffLoading(false);
+      setBirthHandoffError(error instanceof Error ? error.message : String(error));
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [showResultBrowser, birthHandoffRetryNonce, birthReviewEnabled, birthRunIdentity, effectiveGalaxyBirthVisualState?.handoffReady, effectiveGalaxyBirthVisualState?.snapshotId]);
 
   useEffect(() => {
     const active = clusterState === "running" || busyStage === "cluster";
@@ -12040,7 +12541,14 @@ function PipelineView({
   }
 
   async function runClusterTask() {
-    await runLoggedWorker("cluster", papers, settings, onRefresh, onNotice, setBusyStage, activeProject);
+    setResultBrowserIntent("auto");
+    birthAutoExpandRef.current = armGalaxyBirthAutoExpand();
+    setBirthObserverFramingMode("auto");
+    try {
+      await runLoggedWorker("cluster", papers, settings, onRefresh, onNotice, setBusyStage, activeProject);
+    } finally {
+      birthAutoExpandRef.current = clearArmedGalaxyBirthAutoExpand(birthAutoExpandRef.current);
+    }
   }
 
   const primaryTask = currentStepId === "prepare"
@@ -12073,15 +12581,39 @@ function PipelineView({
           }
         : {
             title: "热点结果已经准备好",
-            description: `当前项目已有 ${hotspots.length} 个热点，可以进入热点库检查结论、证据和报告生成入口。`,
+            description: `当前项目已有 ${hotspots.length} 个热点。选择热点浏览论文，再进入详情、证据与阅读；原有语义星图仍可使用。`,
             buttonLabel: "查看热点结果",
             icon: Atom,
-            action: () => onNavigate("hotspots"),
+            action: () => {
+              if (!resultSnapshotId) { onNavigate("hotspots"); return; }
+              setResultBrowserIntent("open");
+              birthObserverRef.current?.scrollIntoView({ block: "start", behavior: "auto" });
+            },
           };
   const PrimaryTaskIcon = primaryTask.icon;
   const currentTaskRunning = currentState === "running" || Boolean(busyStage);
   const canRerunClean = cleanState === "done";
   const canRerunCluster = clusterState === "done";
+  const birthObserverVisible = Boolean(effectiveGalaxyBirthVisualState);
+  const birthObserverTerminalUncommitted = Boolean(
+    effectiveGalaxyBirthVisualState?.terminal && !effectiveGalaxyBirthVisualState.handoffReady,
+  );
+  const birthObserverStatus = birthHandoffLoading
+    ? "正在校验正式快照"
+    : birthHandoffError
+      ? "正式交接待重试"
+      : birthCanvasDiagnostics?.handoffState === "complete"
+        ? "已原子交接"
+        : effectiveGalaxyBirthVisualState?.handoffReady
+          && birthCanvasDiagnostics?.narrativePhase !== "complete"
+          ? "计算已完成，视觉正在收敛"
+        : effectiveGalaxyBirthVisualState?.status === "committing"
+          ? "最终布局收敛中，正在提交"
+          : birthObserverTerminalUncommitted
+            ? "未提交，保留最后真实状态"
+            : birthMotionPaused
+              ? "画面已暂停，后台任务继续"
+              : "实时观测";
 
   return (
     <div className="page-grid pipeline-page">
@@ -12120,6 +12652,202 @@ function PipelineView({
           );
         })}
       </ol>
+
+      {showResultBrowser ? (
+        <section ref={birthObserverRef} tabIndex={-1}
+          className={`pipeline-birth-observer ${birthObserverExpanded ? "pipeline-birth-observer--expanded" : ""}`}>
+          <GalaxyResultBrowser scope={{ databaseDir: settings.databaseDir, projectId: activeProject.id, snapshotId: resultSnapshotId }}
+            expanded={birthObserverExpanded} expandButtonRef={birthExpandButtonRef} loadPayload={() => getV20GalaxyPayload({
+              databaseDir: settings.databaseDir, projectId: activeProject.id, mode: "nebula",
+            })}
+            onToggleExpanded={toggleBirthObserverExpanded} onRefresh={onRefresh}
+            onOpenHotspot={onOpenResultHotspot}
+            onOpenPaper={(paper) => onOpenResultPaper(paper, resultSnapshotId)}
+            onOpenSemantic={() => onNavigate("galaxy")}
+            onObserve={birthObserverVisible ? () => setResultBrowserIntent("observe") : undefined} />
+        </section>
+      ) : birthObserverVisible && effectiveGalaxyBirthVisualState && (
+        <section
+          ref={birthObserverRef}
+          tabIndex={-1}
+          className={`pipeline-birth-observer ${birthObserverExpanded ? "pipeline-birth-observer--expanded" : ""}`}
+          data-galaxy-birth-presentation="birth-observer"
+          data-galaxy-birth-run-key={birthRunIdentity}
+          data-galaxy-birth-sequence={effectiveGalaxyBirthVisualState.sequence}
+          data-galaxy-birth-handoff={birthCanvasDiagnostics?.handoffState ?? (birthHandoffLoading ? "loading" : "preview")}
+          data-galaxy-birth-identity-replacements={birthCanvasDiagnostics?.identityReplacementCount ?? effectiveGalaxyBirthVisualState.diagnostics.identityReplacementCount}
+        >
+          <div className="pipeline-birth-observer-header">
+            <div>
+              <div className="panel-title"><Orbit size={15} />星系诞生观测站</div>
+              <p>只呈现阶段 7 已产生的真实论文、归属、坐标与谱系；当前状态不会覆盖旧 V20。</p>
+            </div>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <span className={`quiet-chip ${birthObserverTerminalUncommitted || birthHandoffError ? "text-amber" : "text-cyan"}`}>{birthObserverStatus}</span>
+              {birthReviewEnabled && (
+                <>
+                  <span className="quiet-chip text-amber">开发回放，不代表实时建模</span>
+                  <button
+                    type="button"
+                    className="secondary-action h-8 px-2"
+                    onClick={() => setBirthReviewFrameIndex((index) => Math.max(0, index - 1))}
+                    disabled={birthReviewFrameIndex <= 0}
+                  >
+                    上一阶段
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-action h-8 px-2"
+                    onClick={() => setBirthReviewFrameIndex((index) => Math.min(birthReviewFrames.length - 1, index + 1))}
+                    disabled={birthReviewFrameIndex >= birthReviewFrames.length - 1}
+                  >
+                    下一阶段
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="secondary-action h-8 gap-1.5"
+                onClick={() => setBirthMotionPaused((paused) => !paused)}
+                aria-pressed={birthMotionPaused}
+              >
+                {birthMotionPaused ? <Play size={13} /> : <Pause size={13} />}
+                {birthMotionPaused ? "继续画面" : "暂停画面"}
+              </button>
+              {birthCanvasDiagnostics?.narrativePhase !== "complete" && (
+                <button
+                  type="button"
+                  className="secondary-action h-8 gap-1.5"
+                  onClick={() => setBirthSkipNonce((nonce) => nonce + 1)}
+                >
+                  <SkipForward size={13} />立即完成动画
+                </button>
+              )}
+              {birthObserverExpanded && semanticModeling && (
+                <>
+                  <button
+                    type="button"
+                    className="secondary-action h-8 gap-1.5"
+                    onClick={() => void controlSemanticTask(semanticModeling.paused ? "resume" : "pause")}
+                    disabled={!semanticModeling.cancellable}
+                  >
+                    {semanticModeling.paused ? <Play size={13} /> : <Pause size={13} />}
+                    {semanticModeling.paused ? "恢复任务" : "暂停任务"}
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-action h-8 gap-1.5"
+                    onClick={() => void controlSemanticTask("cancel")}
+                    disabled={!semanticModeling.cancellable}
+                  >
+                    <Square size={12} />取消任务
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="secondary-action h-8 gap-1.5"
+                onClick={() => setBirthCameraFitNonce((nonce) => nonce + 1)}
+              >
+                <LocateFixed size={13} />适配当前
+              </button>
+              <button
+                type="button"
+                className="secondary-action h-8 gap-1.5"
+                onClick={() => setBirthObserverFramingMode(
+                  birthCanvasDiagnostics?.cameraFramingMode === "primary" ? "global" : "primary",
+                )}
+              >
+                <LocateFixed size={13} />
+                {birthCanvasDiagnostics?.cameraFramingMode === "primary" ? "查看全局" : "返回主热点"}
+              </button>
+              <button
+                ref={birthExpandButtonRef}
+                type="button"
+                className="secondary-action h-8 gap-1.5"
+                onClick={toggleBirthObserverExpanded}
+                aria-pressed={birthObserverExpanded}
+              >
+                {birthObserverExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                {birthObserverExpanded ? "退出铺满" : "铺满观测"}
+              </button>
+              {birthHandoffError && (
+                <button
+                  type="button"
+                  className="secondary-action h-8 gap-1.5"
+                  onClick={() => setBirthHandoffRetryNonce((nonce) => nonce + 1)}
+                >
+                  <RefreshCw size={13} />
+                  重试交接
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="pipeline-birth-observer-viewport">
+            <App17GalaxyCanvas
+              active
+              payload={birthHandoffPayload ?? EMPTY_BIRTH_OBSERVER_PAYLOAD}
+              selectedId=""
+              selectedPaperId=""
+              visualMode="galaxy"
+              presentationMode="birth-observer"
+              birthVisualState={effectiveGalaxyBirthVisualState}
+              birthMountMode={birthMountRef.current?.mode ?? "hydrate-latest"}
+              birthHandoffPayload={birthHandoffPayload}
+              birthHandoffError={birthHandoffError}
+              birthMotionPaused={birthMotionPaused}
+              birthCameraFitNonce={birthCameraFitNonce}
+              birthSkipNonce={birthSkipNonce}
+              birthObserverExpanded={birthObserverExpanded}
+              birthObserverFramingMode={birthObserverFramingMode}
+              detailedAssetMode="native"
+              command={BIRTH_OBSERVER_COMMAND}
+              onSelect={() => undefined}
+              onSelectPaper={() => undefined}
+              onClearSelection={() => undefined}
+              onBirthDiagnostics={setBirthCanvasDiagnostics}
+              interactionMode="explore"
+              labelsVisible={false}
+            />
+            <div className="pipeline-birth-observer-hud" aria-live="polite">
+              <span>{effectiveGalaxyBirthVisualState.stage}</span>
+              <span>叙事 {({ chaos: "环境尘埃", condensing: "论文星凝聚", attracting: "热点牵引", stabilizing: "稳定成系", complete: "完成" } as Record<string, string>)[birthCanvasDiagnostics?.narrativePhase ?? "chaos"]}</span>
+              <span>文献总数 {effectiveGalaxyBirthVisualState.counts.paperTotal.toLocaleString()}</span>
+              <span>建模处理量 {effectiveGalaxyBirthVisualState.counts.paperProcessed.toLocaleString()}</span>
+              <span>预览实体 {effectiveGalaxyBirthVisualState.papers.length.toLocaleString()}</span>
+              <span>当前可见 {birthCanvasDiagnostics?.visiblePaperCount.toLocaleString() ?? "0"}</span>
+              <span>{effectiveGalaxyBirthVisualState.hotspots.filter((hotspot) => hotspot.targetPosition).length} 坐标热点</span>
+              <span>{birthCanvasDiagnostics?.lineageCount ?? 0} 条真实谱系</span>
+              {effectiveGalaxyBirthVisualState.layoutCheckpoint && (
+                <span>
+                  计算检查点 {birthCanvasDiagnostics?.authoritativeCheckpointId ?? effectiveGalaxyBirthVisualState.layoutCheckpoint.id}
+                  {` · 已使用 ${effectiveGalaxyBirthVisualState.layoutCheckpoint.processed.toLocaleString()}/${effectiveGalaxyBirthVisualState.layoutCheckpoint.total.toLocaleString()} 篇`}
+                </span>
+              )}
+              <span>视觉检查点 {birthCanvasDiagnostics?.visualCheckpointId ?? 0}</span>
+              <span>排队 {birthCanvasDiagnostics?.narrativeQueueLength ?? 0}</span>
+              <span>环境尘埃 {birthCanvasDiagnostics?.ambientDustCount ?? 0}（非数据）</span>
+              {birthCanvasDiagnostics && (
+                <span>
+                  展示尺度已展开 · 全局 {birthCanvasDiagnostics.presentationGlobalScale.toFixed(2)}×
+                  {` · 局部 ${birthCanvasDiagnostics.presentationLocalScaleMin.toFixed(2)}–${birthCanvasDiagnostics.presentationLocalScaleMax.toFixed(2)}×`}
+                </span>
+              )}
+              <span>
+                镜头 {birthCanvasDiagnostics?.cameraFramingMode === "primary" ? "主热点近景" : "多热点全局"}
+              </span>
+            </div>
+          </div>
+          <div className="pipeline-birth-observer-footer">
+            <span>后台任务控制位于建模进度区；“暂停画面”只冻结视觉运动。</span>
+            {!effectiveGalaxyBirthVisualState.layoutCheckpoint && effectiveGalaxyBirthVisualState.terminal && (
+              <span className="text-ink/55">数据量较小或任务较快，已直接完成布局。</span>
+            )}
+            {birthObserverTerminalUncommitted && <span className="text-amber/80">论文详情、报告与证据跳转在未提交状态下保持禁用。</span>}
+            {birthHandoffError && <span className="text-danger">{birthHandoffError}</span>}
+          </div>
+        </section>
+      )}
 
       <section className={`pipeline-primary-panel pipeline-primary-${currentState}`}>
         <div className="pipeline-primary-copy">
@@ -12167,7 +12895,12 @@ function PipelineView({
             </div>
           )}
           {modelingPreview && (
-            <div className="mini-card mt-4" data-modeling-preview-protocol={modelingPreview.protocolVersion}>
+            <div
+              className="mini-card mt-4"
+              data-modeling-preview-protocol={modelingPreview.protocolVersion}
+              data-modeling-preview-runtime-listener={modelingPreviewRuntime.listenerActive ? "active" : "inactive"}
+              data-galaxy-birth-identity-replacements={effectiveGalaxyBirthVisualState?.diagnostics.identityReplacementCount ?? 0}
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="panel-title">
                   <Network size={15} />
@@ -12175,6 +12908,7 @@ function PipelineView({
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs text-ink/45">
                   {modelingPreviewRecovered && <span className="quiet-chip text-cyan">已从后端恢复</span>}
+                  <span>{modelingPreviewRecoveryLabel}</span>
                   <span>{modelingPreviewStatusLabel}</span>
                   <span>序列 {modelingPreview.sequence}</span>
                 </div>
@@ -12183,7 +12917,7 @@ function PipelineView({
                 <div><span className="text-ink/35">阶段</span><div className="mt-1 text-ink/70">{modelingPreview.stage}</div></div>
                 <div><span className="text-ink/35">输入修订</span><div className="mt-1 text-ink/70">{modelingPreview.inputLibraryRevision}</div></div>
                 <div><span className="text-ink/35">Operation</span><div className="mt-1 font-mono text-ink/70">{modelingPreview.operationId.slice(0, 18)}</div></div>
-                <div><span className="text-ink/35">可视实体</span><div className="mt-1 text-ink/70">{modelingPreview.counts.visiblePapers.toLocaleString()} 篇</div></div>
+                <div><span className="text-ink/35">视觉实体</span><div className="mt-1 text-ink/70">{(effectiveGalaxyBirthVisualState?.diagnostics.paperEntities ?? 0).toLocaleString()} 篇</div></div>
               </div>
               <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-ink/50">
                 <span>论文 {modelingPreview.counts.paperProcessed.toLocaleString()} / {modelingPreview.counts.paperTotal.toLocaleString()}</span>
@@ -12193,6 +12927,8 @@ function PipelineView({
                 <span>归属 {modelingPreview.counts.assignments.toLocaleString()}</span>
                 <span>布局 {modelingPreview.counts.layouts.toLocaleString()}</span>
                 <span>Lineage {modelingPreview.counts.lineage.toLocaleString()}</span>
+                <span>身份替换 {effectiveGalaxyBirthVisualState?.diagnostics.identityReplacementCount ?? 0}</span>
+                <span>恢复合并 {effectiveGalaxyBirthVisualState?.diagnostics.recoveryMergeCount ?? 0}</span>
               </div>
               {modelingPreview.terminalReason && (
                 <div className="mt-3 text-xs text-danger">{modelingPreview.terminalReason}</div>
@@ -14201,6 +14937,7 @@ function PaperDocumentPanel({
   paper,
   refreshRevision = 0,
   onReadVersion,
+  onReadInAgent,
   onInstitutionSourceOpened,
   onNotice,
 }: {
@@ -14209,6 +14946,7 @@ function PaperDocumentPanel({
   paper: Paper;
   refreshRevision?: number;
   onReadVersion: (versionId: string) => void;
+  onReadInAgent?: (versionId: string) => void;
   onInstitutionSourceOpened: () => void;
   onNotice: AppNoticeHandler;
 }) {
@@ -14474,6 +15212,12 @@ function PaperDocumentPanel({
                     >
                       <BookOpen size={14} />阅读全文
                     </button>
+                    {onReadInAgent ? (
+                      <button className="secondary-action h-8 gap-2 px-3" type="button"
+                        data-agent-reader-version={version.id} onClick={() => onReadInAgent(version.id)}>
+                        <BookOpen size={14} />在 Agent 中阅读
+                      </button>
+                    ) : null}
                     <button className="secondary-action h-8 gap-2 px-3" type="button" onClick={() => void openVersion(version.id)}>
                       打开原始文件
                     </button>

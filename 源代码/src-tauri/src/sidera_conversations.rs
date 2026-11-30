@@ -296,7 +296,6 @@ pub fn list_conversations(
     let project_id = validate_project_id(&input.project_id)?;
     let root = storage_root(&input.database_dir)?;
     let connection = open_store(&root)?;
-    mark_interrupted(&connection, project_id)?;
     let status = normalize_status_filter(input.status.as_deref())?;
     let query = input.query.unwrap_or_default().trim().to_lowercase();
     let mut statement = connection
@@ -403,7 +402,6 @@ pub fn open_conversation(input: ConversationIdInput) -> Result<SideraConversatio
     validate_conversation_id(&input.conversation_id)?;
     let root = storage_root(&input.database_dir)?;
     let mut connection = open_store(&root)?;
-    mark_interrupted(&connection, project_id)?;
     let now = timestamp_ms();
     let transaction = connection.transaction().map_err(store_error)?;
     let changed = transaction
@@ -423,13 +421,39 @@ pub fn open_conversation(input: ConversationIdInput) -> Result<SideraConversatio
     get_snapshot_by_id(&connection, &root, project_id, &input.conversation_id)
 }
 
+/// Historical abstract reload is read-only. It must not mark active turns
+/// interrupted, change the selected session or treat old citations as read.
+pub fn institution_abstracts(input: &ConversationIdInput) -> Result<Vec<research_hotspots_core::institution_agent::InstitutionAbstractEvidence>, String> {
+    validate_project_id(&input.project_id)?;
+    validate_conversation_id(&input.conversation_id)?;
+    let path = storage_root(&input.database_dir)?.join("conversations-v1.sqlite");
+    if !path.is_file() { return Ok(Vec::new()); }
+    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(store_error)?;
+    let mut statement = connection.prepare("SELECT t.entity_refs_json FROM turns t JOIN conversations c ON c.id=t.conversation_id WHERE c.id=?1 AND c.project_id=?2 AND t.assistant_status='complete' AND t.citation_status='verified' AND t.evidence_gate_status='evidence-verified'").map_err(store_error)?;
+    let rows = statement.query_map(params![input.conversation_id, input.project_id], |row| row.get::<_, String>(0)).map_err(store_error)?;
+    let mut evidence = Vec::new();
+    for row in rows {
+        let value: Value = serde_json::from_str(&row.map_err(store_error)?).unwrap_or(Value::Null);
+        for reference in value.as_array().into_iter().flatten() {
+            if reference.get("kind").and_then(Value::as_str) != Some("institution-abstract") { continue; }
+            if let Some(value) = reference.get("institutionEvidence") {
+                if let Ok(snapshot) = serde_json::from_value::<research_hotspots_core::institution_agent::InstitutionAbstractEvidence>(value.clone()) {
+                    if reference.get("entityId").and_then(Value::as_str) == Some(snapshot.id.as_str())
+                        && reference.get("citationIndex").and_then(Value::as_u64).is_some_and(|index| index > 0)
+                        && snapshot.validate().is_ok() { evidence.push(snapshot); }
+                }
+            }
+        }
+    }
+    Ok(evidence)
+}
+
 pub fn open_most_recent(
     input: ConversationScopeInput,
 ) -> Result<Option<SideraConversationSnapshot>, String> {
     let project_id = validate_project_id(&input.project_id)?;
     let root = storage_root(&input.database_dir)?;
     let connection = open_store(&root)?;
-    mark_interrupted(&connection, project_id)?;
     let id = connection
         .query_row(
             r#"SELECT c.id
@@ -543,7 +567,7 @@ pub fn upsert_turn(input: UpsertConversationTurnInput) -> Result<SideraStoredTur
     if !owns_conversation {
         return Err("SIDERA_CONVERSATION_NOT_FOUND".to_string());
     }
-    transaction
+    let changed = transaction
         .execute(
             r#"INSERT INTO turns(
                  id, conversation_id, submitted_at_ms, user_text, assistant_status,
@@ -558,7 +582,8 @@ pub fn upsert_turn(input: UpsertConversationTurnInput) -> Result<SideraStoredTur
                  citation_status = excluded.citation_status,
                  evidence_gate_status = excluded.evidence_gate_status,
                  usage_json = excluded.usage_json,
-                 updated_at_ms = excluded.updated_at_ms"#,
+                  updated_at_ms = excluded.updated_at_ms
+                WHERE turns.conversation_id = excluded.conversation_id"#,
             params![
                 input.id,
                 input.conversation_id,
@@ -579,18 +604,17 @@ pub fn upsert_turn(input: UpsertConversationTurnInput) -> Result<SideraStoredTur
             ],
         )
         .map_err(store_error)?;
+    if changed != 1 { return Err("SIDERA_CONVERSATION_TURN_OWNER_MISMATCH".into()); }
     let title = first_prompt_title(&input.user_text);
     transaction
         .execute(
             r#"UPDATE conversations
                   SET title = CASE WHEN title = ?1 THEN ?2 ELSE title END,
-                      updated_at_ms = ?3,
-                      last_opened_at_ms = ?3
+                      updated_at_ms = ?3
                 WHERE id = ?4 AND project_id = ?5"#,
             params![DEFAULT_TITLE, title, now, input.conversation_id, project_id],
         )
         .map_err(store_error)?;
-    set_active_tx(&transaction, project_id, &input.conversation_id, now)?;
     transaction.commit().map_err(store_error)?;
     get_turn(&connection, &input.id)
 }
@@ -1064,6 +1088,15 @@ fn set_active_tx(
     Ok(())
 }
 
+/// Explicit crash/startup recovery, never a side effect of browsing history.
+/// The desktop caller holds the session-pool idle barrier while this runs.
+pub fn recover_interrupted(input: ConversationScopeInput) -> Result<(), String> {
+    let project_id = validate_project_id(&input.project_id)?;
+    let root = storage_root(&input.database_dir)?;
+    let connection = open_store(&root)?;
+    mark_interrupted(&connection, project_id)
+}
+
 fn mark_interrupted(connection: &Connection, project_id: &str) -> Result<(), String> {
     connection
         .execute(
@@ -1080,6 +1113,7 @@ fn mark_interrupted(connection: &Connection, project_id: &str) -> Result<(), Str
 }
 
 fn storage_root(database_dir: &str) -> Result<PathBuf, String> {
+    crate::sidera_dev_acceptance::validate_database_dir(database_dir)?;
     let trimmed = database_dir.trim();
     if trimmed.is_empty() {
         return Err("SIDERA_CONVERSATION_DATABASE_DIR_REQUIRED".to_string());
@@ -1264,6 +1298,86 @@ mod tests {
     }
 
     #[test]
+    fn institution_history_missing_store_does_not_create_or_recover_anything() {
+        let root = TestDirectory::new("online-missing-store");
+        let input = ConversationIdInput { database_dir: root.as_string(), project_id: "project-test".into(), conversation_id: "history-a".into() };
+        assert!(institution_abstracts(&input).unwrap().is_empty());
+        assert!(!root.0.join("Sidera").exists());
+    }
+
+    #[test]
+    fn institution_history_reads_only_cited_verified_snapshots_without_mutating_turns() {
+        use research_hotspots_core::institution_agent::FrozenInstitutionSearch;
+        use research_hotspots_core::research_search::{LiteratureSearchRequest, ResearchSearchRun, ResearchSearchStatus, ResearchSearchTruth};
+        let root = TestDirectory::new("online-saved-history");
+        create_conversation(conversation(&root, "history-a")).unwrap();
+        create_conversation(conversation(&root, "history-b")).unwrap();
+        let candidate = serde_json::from_value(serde_json::json!({"id":"exact-candidate", "title":"Saved fixture",
+            "authors":["Alice"], "sourceDatabase":"Fixture", "sourceIds":["provider-id"], "providerRecordId":"provider-id",
+            "abstractText":"Original captured abstract.", "recordKind":"journal-article", "fullTextStatus":"unknown",
+            "fullTextRoute":"browser-fallback", "connectorIds":["whu-academic-discovery-v2"],
+            "producerVersions":["whu-academic-discovery-v2-structured"], "fieldProvenance":{}})).unwrap();
+        let frozen = FrozenInstitutionSearch { run: ResearchSearchRun { task_id:"saved-search".into(), epoch:3, sequence:1,
+            request: LiteratureSearchRequest::whu("original query"), status: ResearchSearchStatus::Complete,
+            candidates: vec![candidate], source_reports: vec![], truth: ResearchSearchTruth::default(),
+            code:"fixture".into(), message:"fixture".into(), started_at_ms:10, updated_at_ms:20, finished_at_ms:Some(20) }, routes:Default::default() };
+        let saved = frozen.abstract_evidence("exact-candidate").unwrap();
+        let refs = serde_json::json!([{"kind":"institution-abstract", "entityId":saved.id, "citationIndex":1, "institutionEvidence":saved}]);
+        for (id, convo, status, verified, references) in [
+            ("cited", "history-a", "complete", true, refs.clone()),
+            ("active", "history-a", "streaming", true, refs.clone()),
+            ("failed", "history-a", "failed", true, refs.clone()),
+            ("unverified", "history-a", "complete", false, refs.clone()),
+            ("foreign", "history-b", "complete", true, refs.clone()),
+            ("uncited", "history-a", "complete", true, serde_json::json!([])),
+        ] {
+            upsert_turn(UpsertConversationTurnInput { database_dir:root.as_string(), project_id:"project-test".into(),
+                conversation_id:convo.into(), id:id.into(), submitted_at_ms:10, user_text:"fixture".into(),
+                assistant_status:status.into(), assistant_markdown:"fixture answer".into(), entity_refs:references,
+                retrieval_mode:Some("institution-abstract".into()), citation_status:Some(if verified {"verified"} else {"unverified"}.into()),
+                evidence_gate_status:Some(if verified {"evidence-verified"} else {"invalid"}.into()), usage:None }).unwrap();
+        }
+        let db = root.0.join("Sidera/conversations-v1.sqlite");
+        let before = fs::read(&db).unwrap();
+        let input = ConversationIdInput { database_dir:root.as_string(), project_id:"project-test".into(), conversation_id:"history-a".into() };
+        let restored = institution_abstracts(&input).unwrap();
+        assert_eq!(restored, vec![saved.clone()]);
+        assert_eq!(restored[0].captured_at_ms, 20);
+        assert!(institution_abstracts(&ConversationIdInput { project_id:"wrong-project".into(), ..input }).unwrap().is_empty());
+        assert_eq!(fs::read(&db).unwrap(), before, "read-only reload must not change sessions or mark active turns interrupted");
+        let connection = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(connection.query_row("SELECT assistant_status FROM turns WHERE id='active'", [], |row| row.get::<_,String>(0)).unwrap(), "streaming");
+    }
+
+    #[test]
+    fn background_turn_checkpoint_preserves_selected_b_and_turn_ownership() {
+        let root = TestDirectory::new("background-owner");
+        create_conversation(conversation(&root, "conversation-a")).unwrap();
+        let write = |conversation_id: &str, text: &str| UpsertConversationTurnInput {
+            database_dir: root.as_string(), project_id: "project-test".into(),
+            conversation_id: conversation_id.into(), id: "background-turn-a".into(),
+            submitted_at_ms: 1, user_text: "A question".into(), assistant_status: "streaming".into(),
+            assistant_markdown: text.into(), entity_refs: Value::Array(Vec::new()),
+            retrieval_mode: None, citation_status: None, evidence_gate_status: None, usage: None,
+        };
+        upsert_turn(write("conversation-a", "A initial")).unwrap();
+        create_conversation(conversation(&root, "conversation-b")).unwrap();
+        upsert_turn(write("conversation-a", "A while B visible")).unwrap();
+        list_conversations(ListConversationsInput { database_dir: root.as_string(),
+            project_id: "project-test".into(), status: None, query: None }).unwrap();
+        let selected = open_most_recent(scope(&root)).unwrap().unwrap();
+        assert_eq!(selected.conversation.id, "conversation-b", "A checkpoint must not reselect A or mark B viewed");
+        let error = upsert_turn(write("conversation-b", "foreign B overwrite")).unwrap_err();
+        assert_eq!(error, "SIDERA_CONVERSATION_TURN_OWNER_MISMATCH");
+        let a = open_conversation(ConversationIdInput { database_dir: root.as_string(),
+            project_id: "project-test".into(), conversation_id: "conversation-a".into() }).unwrap();
+        assert_eq!(a.turns[0].assistant_status, "streaming", "list/open must not recover live turns");
+        assert_eq!(a.turns[0].assistant_markdown, "A while B visible");
+        recover_interrupted(scope(&root)).unwrap();
+        let a = open_most_recent(scope(&root)).unwrap().unwrap();
+        assert_eq!(a.turns[0].assistant_status, "interrupted", "explicit startup recovery still works");
+    }
+    #[test]
     fn conversation_lifecycle_marks_interrupted_and_cascades_session_delete() {
         let root = TestDirectory::new("lifecycle");
         let created = create_conversation(conversation(&root, "conversation-one"))
@@ -1308,7 +1422,13 @@ mod tests {
         let reopened = open_most_recent(scope(&root))
             .expect("open recent conversation")
             .expect("recent conversation exists");
-        assert_eq!(reopened.turns[0].assistant_status, "interrupted");
+        assert_eq!(reopened.turns[0].assistant_status, "streaming", "history navigation must not interrupt a live turn");
+        let opened = open_conversation(ConversationIdInput { database_dir: root.as_string(),
+            project_id: "project-test".into(), conversation_id: "conversation-one".into() }).unwrap();
+        assert_eq!(opened.turns[0].assistant_status, "streaming");
+        recover_interrupted(scope(&root)).expect("explicit startup recovery after workers stop");
+        let recovered = open_most_recent(scope(&root)).unwrap().unwrap();
+        assert_eq!(recovered.turns[0].assistant_status, "interrupted");
 
         let renamed = rename_conversation(RenameConversationInput {
             database_dir: root.as_string(),

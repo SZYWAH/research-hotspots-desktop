@@ -44,6 +44,13 @@ pub(crate) fn bind_webview_window_owner<'a, M>(
 where
     M: Manager<Wry>,
 {
+    // Auth/result popups must share their institution opener's isolated
+    // environment, never the main/personal WebView profile. Normal mode is unchanged.
+    let builder = match crate::sidera_dev_acceptance::environment().map_err(|_| WINDOW_OWNER_BIND_FAILED)? {
+        Some(environment) => builder.data_directory(environment.owned_directory("webview-institution")
+            .map_err(|_| WINDOW_OWNER_BIND_FAILED)?),
+        None => builder,
+    };
     #[cfg(windows)]
     {
         let hwnd = host

@@ -2,6 +2,13 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Single-paper workflow uses the existing panel material, not a new art layer. */
+.institution-single-acquisition { padding: 16px; display: grid; gap: 10px; }
+.institution-single-acquisition p { margin: 0; overflow-wrap: anywhere; }
+.institution-single-acquisition__heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.institution-single-acquisition .button-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.institution-single-acquisition select { max-width: 100%; }
+
 :root {
   --color-ink: 236 238 241;
   --color-paper: 8 8 9;
@@ -355,6 +362,22 @@ button:focus-visible {
   .agent-navigation-drawer.sidebar-surface {
     border-right: 0;
     background: transparent;
+  }
+
+  /* Agent navigation can cover answers, not just stars: obscure sibling text
+     with an opaque backing instead of adding expensive backdrop blur. */
+  .app-shell[data-shell-scene="agent"] .agent-navigation-scrim {
+    background: rgba(0, 0, 0, 0.18);
+  }
+
+  .app-shell[data-shell-scene="agent"] .agent-navigation-drawer.sidebar-surface {
+    border-right: 1px solid rgba(222, 236, 251, 0.10);
+    border-radius: 0 16px 0 0;
+    background: #000000;
+    box-shadow: 18px 0 42px rgba(0, 0, 0, 0.32);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   .agent-navigation-drawer .brand-block,
@@ -3951,6 +3974,79 @@ button:focus-visible {
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
   }
 
+  .pipeline-birth-observer {
+    @apply overflow-hidden border;
+    border-color: rgb(var(--color-cyan) / 0.24);
+    border-radius: var(--radius-lg);
+    background: rgba(0, 0, 0, 0.42);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  }
+
+  .pipeline-birth-observer--expanded {
+    position: fixed;
+    inset: var(--sidera-titlebar-height) 0 0;
+    z-index: 140;
+    display: flex;
+    min-height: 0;
+    flex-direction: column;
+    border-width: 0;
+    border-radius: 0;
+    background: #000;
+  }
+
+  .pipeline-birth-observer--expanded .pipeline-birth-observer-header,
+  .pipeline-birth-observer--expanded .pipeline-birth-observer-footer {
+    flex: 0 0 auto;
+  }
+
+  .pipeline-birth-observer--expanded .pipeline-birth-observer-viewport {
+    height: auto;
+    min-height: 0;
+    flex: 1 1 auto;
+  }
+
+  .pipeline-birth-observer-header {
+    @apply flex flex-wrap items-start justify-between gap-4 border-b px-4 py-3;
+    border-color: rgb(var(--color-line) / 0.28);
+    background: linear-gradient(100deg, rgb(var(--color-cyan) / 0.075), transparent 62%);
+  }
+
+  .pipeline-birth-observer-header p {
+    @apply mt-1 text-xs leading-5 text-ink/45;
+  }
+
+  .pipeline-birth-observer-viewport {
+    @apply relative isolate overflow-hidden;
+    height: clamp(300px, 43vw, 540px);
+    min-height: 300px;
+    background: #000;
+  }
+
+  .pipeline-birth-observer-viewport .reference-galaxy-backdrop,
+  .pipeline-birth-observer-viewport .reference-galaxy-canvas-host,
+  .pipeline-birth-observer-viewport .app17-galaxy-label-canvas,
+  .pipeline-birth-observer-viewport .reference-galaxy-vignette {
+    position: absolute;
+    inset: 0;
+  }
+
+  .pipeline-birth-observer-viewport .reference-galaxy-canvas-host canvas {
+    width: 100%;
+    height: 100%;
+  }
+
+  .pipeline-birth-observer-hud {
+    @apply pointer-events-none absolute bottom-3 left-3 right-3 z-10 flex flex-wrap gap-x-4 gap-y-1 border px-3 py-2 text-[11px] text-ink/55 backdrop-blur-md;
+    border-color: rgb(var(--color-line) / 0.28);
+    border-radius: var(--radius-md);
+    background: rgba(4, 7, 12, 0.72);
+  }
+
+  .pipeline-birth-observer-footer {
+    @apply flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2.5 text-xs text-ink/40;
+    border-color: rgb(var(--color-line) / 0.24);
+  }
+
   .pipeline-primary-failed {
     border-color: rgb(var(--color-danger) / 0.3);
     background:
@@ -4069,6 +4165,10 @@ button:focus-visible {
 
     .pipeline-primary-button {
       width: fit-content;
+    }
+
+    .pipeline-birth-observer-viewport {
+      height: clamp(300px, 56vw, 470px);
     }
   }
 
@@ -4277,6 +4377,14 @@ button:focus-visible {
   }
 
   @media (forced-colors: active) {
+    .app-shell[data-shell-scene="agent"] .agent-navigation-drawer.sidebar-surface {
+      border-right: 1px solid CanvasText;
+      background: Canvas;
+      color: CanvasText;
+      box-shadow: none;
+      text-shadow: none;
+    }
+
     .sidera-agent-activity {
       border: 1px solid CanvasText;
       background: Canvas;

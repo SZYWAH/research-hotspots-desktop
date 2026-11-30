@@ -49,6 +49,8 @@ pub struct SideraAnswerEntityReference {
     pub page_index: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anchor: Option<crate::document_derived::SideraDocumentEvidenceAnchor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub institution_evidence: Option<crate::institution_agent::InstitutionAbstractEvidence>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -108,6 +110,8 @@ pub enum SideraPiEventPayload {
     RuntimeError {
         #[serde(skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
         code: String,
         message: String,
     },
@@ -277,6 +281,7 @@ mod tests {
                     document_version_id: None,
                     page_index: None,
                     anchor: None,
+                    institution_evidence: None,
                 }],
                 retrieval_mode: Some("hybrid".to_string()),
                 citation_status: Some("verified".to_string()),

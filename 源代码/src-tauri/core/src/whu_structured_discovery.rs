@@ -10,6 +10,10 @@ use crate::research_search::{
     ResearchSearchRetrievalPosition, ResearchSearchRetrievalPositionBasis,
     WHU_ACADEMIC_DISCOVERY_V2_CONNECTOR_ID,
 };
+use crate::whu_record_navigation::{
+    set_whu_record_reading_links, supplement_whu_record_navigation,
+    WhuNavigationObservation, WhuPrimoContext, WhuRecordNavigation,
+};
 
 pub const WHU_STRUCTURED_CONNECTOR_VERSION: &str = "whu-academic-discovery-v2-structured";
 pub const STRUCTURED_ROUTE_UNAVAILABLE: &str = "SIDERA_RESEARCH_STRUCTURED_ROUTE_UNAVAILABLE";
@@ -35,6 +39,8 @@ pub const WHU_STRUCTURED_PRIMO_SCHEMA_SHA256: &str =
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WhuStructuredDiscoveryPage {
     pub records: Vec<SideraInstitutionAdapterRecord>,
+    /// Parallel to records, internal navigation only; excluded from page truth.
+    pub record_navigation: Vec<WhuRecordNavigation>,
     pub retrieval_positions: Vec<ResearchSearchRetrievalPosition>,
     pub page_number: Option<usize>,
     pub page_number_observed: bool,
@@ -57,6 +63,25 @@ pub enum WhuStructuredPageAdvance {
     MetadataMissing,
 }
 
+/// Protocol callbacks belong to one result WebView and one pagination step.
+/// The hidden portal and an older request must never advance the current page.
+pub fn whu_structured_request_is_current(
+    captured_window: &str,
+    captured_step: u64,
+    current_window: &str,
+    current_step: u64,
+) -> bool {
+    captured_window == current_window && captured_step == current_step
+}
+
+pub fn whu_structured_request_key(window: &str, request_id_hash: [u8; 32]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(window.len().to_le_bytes());
+    digest.update(window.as_bytes());
+    digest.update(request_id_hash);
+    digest.finalize().into()
+}
+
 /// Classifies only official structured pagination truth. DOM state, request
 /// parameters and inferred result counts are deliberately excluded.
 pub fn classify_whu_structured_page_advance(
@@ -64,6 +89,17 @@ pub fn classify_whu_structured_page_advance(
     candidate: &WhuStructuredDiscoveryPage,
 ) -> WhuStructuredPageAdvance {
     if candidate.page_identity == previous.page_identity {
+        return WhuStructuredPageAdvance::Duplicate;
+    }
+
+    // Primo may repeat the same official range with changed enrichment data.
+    // A different content hash is not evidence of a backwards page navigation.
+    if previous.first_result.is_some()
+        && previous.last_result.is_some()
+        && previous.first_result == candidate.first_result
+        && previous.last_result == candidate.last_result
+        && previous.facet == candidate.facet
+    {
         return WhuStructuredPageAdvance::Duplicate;
     }
 
@@ -175,6 +211,7 @@ pub fn parse_whu_structured_discovery_page(
     let next_cursor = lookup_string_recursive(&value, NEXT_CURSOR_KEYS);
 
     let mut records = Vec::new();
+    let mut record_navigation = Vec::new();
     let mut retrieval_positions = Vec::new();
     let mut seen = HashSet::new();
     for (index, raw) in record_values.iter().enumerate() {
@@ -218,6 +255,7 @@ pub fn parse_whu_structured_discovery_page(
                 ResearchSearchRetrievalPositionBasis::Synthesized
             },
         });
+        record_navigation.push(map_primo_navigation(object).unwrap_or_default());
         records.push(record);
     }
 
@@ -232,6 +270,7 @@ pub fn parse_whu_structured_discovery_page(
     );
     Ok(WhuStructuredDiscoveryPage {
         records,
+        record_navigation,
         retrieval_positions,
         page_number,
         page_number_observed: observed_page_number.is_some(),
@@ -352,7 +391,7 @@ fn official_primo_budget_projection(value: &Value) -> Result<Value, WhuStructure
         copy_allowlisted_fields(
             doc,
             &mut projected_doc,
-            &["_id", "@id", "adaptor", "context"],
+            &["_id", "@id", "adaptor", "context", "permalink", "permaLink", "recordUrl"],
         );
 
         let mut projected_pnx = Map::new();
@@ -404,6 +443,7 @@ fn official_primo_budget_projection(value: &Value) -> Result<Value, WhuStructure
             "control",
             &["recordtype", "sourcerecordid", "recordid"],
         );
+        copy_primo_section(pnx, &mut projected_pnx, "links", &["permalink", "linktorecord"]);
         copy_primo_section(
             pnx,
             &mut projected_pnx,
@@ -566,17 +606,14 @@ fn map_primo_record(object: &Map<String, Value>) -> Option<SideraInstitutionAdap
     let record_kind = classify_record_kind(document_type.as_deref());
     let publication = object_string(display, &["ispartof", "publisher"])
         .or_else(|| addata.and_then(|value| object_string(value, &["jtitle", "btitle", "pub"])));
-    let detail_url = object
-        .get("@id")
-        .and_then(value_string)
-        .and_then(safe_public_locator)
+    // @id is an API resource, never a human-readable record navigation target.
+    let detail_url = map_primo_navigation(object)
+        .and_then(|navigation| navigation.reading_url)
         .unwrap_or_default();
     let availability = object_get(object, &["delivery"])
         .and_then(Value::as_object)
         .and_then(|delivery| object_string(delivery, AVAILABILITY_KEYS));
-    let full_text_status = if !detail_url.is_empty() {
-        SideraInstitutionFullTextStatus::LinkOnly
-    } else if availability
+    let full_text_status = if availability
         .as_deref()
         .is_some_and(|value| contains_any(value, &["available", "可获取", "全文"]))
     {
@@ -632,6 +669,55 @@ fn map_primo_record(object: &Map<String, Value>) -> Option<SideraInstitutionAdap
         catalog_record_id: control.and_then(|value| object_string(value, &["recordid"])),
         isbn_issn: addata.and_then(|value| object_string(value, &["issn", "isbn"])),
     })
+}
+
+fn map_primo_navigation(object: &Map<String, Value>) -> Option<WhuRecordNavigation> {
+    let pnx = object.get("pnx")?.as_object()?;
+    let control = pnx.get("control")?.as_object()?;
+    let primo_record_id = object_string(control, &["recordid"])?;
+    let mut navigation = WhuRecordNavigation {
+        primo_record_id,
+        // Do not use the punctuation-normalizing metadata lookup here:
+        // `_id` and API resource `@id` are different navigation contracts.
+        display_record_id: object.get("_id").and_then(value_string),
+        context: object_string(object, &["context"]).as_deref().and_then(WhuPrimoContext::parse),
+        ..Default::default()
+    };
+    let mut links = Vec::new();
+    for key in ["permalink", "permaLink", "recordUrl"] {
+        if let Some(value) = object.get(key) { collect_navigation_links(&mut links, value); }
+    }
+    if let Some(section) = pnx.get("links").and_then(Value::as_object) {
+        for key in ["permalink", "linktorecord"] {
+            if let Some(value) = section.get(key) {
+                collect_navigation_links(&mut links, value);
+            }
+        }
+    }
+    set_whu_record_reading_links(&mut navigation, &links);
+    Some(navigation)
+}
+
+fn collect_navigation_links(links: &mut Vec<String>, value: &Value) {
+    let values = match value { Value::Array(values) => values.as_slice(), value => std::slice::from_ref(value) };
+    for value in values.iter().take(8) {
+        if let Some(link) = value_string(value) {
+            links.push(link.strip_prefix("$$U").unwrap_or(&link).split("$$").next().unwrap_or("").to_string());
+        }
+    }
+}
+
+/// Supplements only reading URLs. Metadata, positions, schema and page identity
+/// remain exactly the verified structured response; this is not a DOM fallback.
+pub fn supplement_whu_structured_navigation(
+    page: &mut WhuStructuredDiscoveryPage,
+    observation: &WhuNavigationObservation,
+) {
+    for (record, navigation) in page.records.iter_mut().zip(&mut page.record_navigation) {
+        if navigation.primo_record_id.is_empty() { continue; }
+        let _ = supplement_whu_record_navigation(navigation, observation);
+        record.detail_url = navigation.reading_url.clone().unwrap_or_default();
+    }
 }
 
 fn object_authors(object: &Map<String, Value>) -> Option<String> {
@@ -950,6 +1036,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn whu_record_navigation_rest_identity_is_not_a_reading_or_full_text_link() {
+        let page = parse_whu_structured_discovery_page(include_bytes!("../tests/fixtures/whu_record_navigation.json")).unwrap();
+        assert_eq!(page.records.len(), 3);
+        assert_eq!(page.record_navigation[0].display_record_id.as_deref(), Some("local-display-1"));
+        assert!(page.records[0].detail_url.contains("/fulldisplay?"));
+        for record in &page.records {
+            assert!(!record.detail_url.contains("/webservices/rest/"));
+            assert!(record.full_text_url.is_none());
+            assert_eq!(record.full_text_status, SideraInstitutionFullTextStatus::Unknown);
+            assert!(record.abstract_snippet.is_some());
+        }
+        assert!(page.records[1].detail_url.is_empty());
+        assert!(page.records[2].detail_url.is_empty());
+        assert_eq!(page.record_navigation[1].primo_record_id, "pc-1");
+        assert_eq!(page.record_navigation[1].context, Some(WhuPrimoContext::PC));
+        // Preserve the pre-existing provider identity extraction; navigation
+        // must not change its choice to a different PNX identity field.
+        assert_eq!(page.records[1].provider_record_id.as_deref(), Some("pc-1"));
+    }
+
+    #[test]
+    fn whu_record_navigation_supplement_preserves_structured_truth_and_metadata() {
+        use crate::whu_record_navigation::{WhuObservedRecordLink, WHU_PRIMO_HOST};
+        let mut page = parse_whu_structured_discovery_page(include_bytes!("../tests/fixtures/whu_record_navigation.json")).unwrap();
+        let original = page.clone();
+        let observation = WhuNavigationObservation {
+            page_url: format!("https://{WHU_PRIMO_HOST}/primo-explore/search?vid=fixture-view"),
+            records: vec![WhuObservedRecordLink {
+                record_id: "pc-1".into(), display_record_id: Some("observed-pc-display-1".into()),
+                context: Some(WhuPrimoContext::PC),
+                url: Some(format!("https://{WHU_PRIMO_HOST}/primo-explore/fulldisplay?docid=observed-pc-display-1&context=PC&vid=fixture-view")),
+            }],
+        };
+        supplement_whu_structured_navigation(&mut page, &observation);
+        assert!(page.records[1].detail_url.contains("docid=observed-pc-display-1"));
+        assert!(page.records[2].detail_url.is_empty());
+        assert_eq!(page.page_identity, original.page_identity);
+        assert_eq!(page.schema_sha256, original.schema_sha256);
+        assert_eq!(page.retrieval_positions, original.retrieval_positions);
+        assert_eq!((page.total_hits, page.first_result, page.last_result, page.has_more), (Some(7), Some(1), Some(3), Some(true)));
+        for (record, original) in page.records.iter().zip(original.records) {
+            let mut without_navigation = record.clone();
+            without_navigation.detail_url = original.detail_url.clone();
+            assert_eq!(without_navigation, original);
+        }
+    }
+
+    #[test]
+    fn whu_record_navigation_conflicting_response_links_do_not_pick_the_first() {
+        let mut body: Value = serde_json::from_slice(include_bytes!("../tests/fixtures/whu_record_navigation.json")).unwrap();
+        let first = body["docs"][0]["permalink"].as_str().unwrap().to_string();
+        let conflict = first.replace("fixture-view", "conflicting-view");
+        body["docs"][0]["permalink"] = serde_json::json!([first, conflict]);
+        let page = parse_whu_structured_discovery_page(&serde_json::to_vec(&body).unwrap()).unwrap();
+        assert_eq!(page.records.len(), 3);
+        assert!(page.records[0].detail_url.is_empty());
+        assert!(page.record_navigation[0].ambiguous);
+        assert!(page.records[0].abstract_snippet.is_some());
+    }
+
+    #[test]
     fn parses_multilingual_records_and_official_truth() {
         let body = r#"{
           "data": {
@@ -1162,6 +1309,56 @@ mod tests {
             classify_whu_structured_page_advance(&first, &second),
             WhuStructuredPageAdvance::MetadataMissing
         );
+    }
+
+    #[test]
+    fn repeated_range_with_changed_enrichment_waits_instead_of_failing() {
+        let parse = |title: &str| parse_whu_structured_discovery_page(
+            serde_json::json!({"info":{"total":30,"first":1,"last":10},"docs":[
+                {"pnx":{"display":{"title":[title],"type":["article"]},"control":{"recordid":["same"]}}}
+            ]}).to_string().as_bytes()).unwrap();
+        assert_eq!(classify_whu_structured_page_advance(&parse("First"), &parse("Enriched first")),
+            WhuStructuredPageAdvance::Duplicate);
+    }
+
+    #[test]
+    fn protocol_request_fence_excludes_portal_and_earlier_pagination_steps() {
+        assert!(!whu_structured_request_is_current("portal", 1, "result-a", 1));
+        assert!(!whu_structured_request_is_current("result-a", 1, "result-a", 2));
+        assert!(!whu_structured_request_is_current("result-a", 2, "result-b", 2));
+        assert!(whu_structured_request_is_current("result-a", 2, "result-a", 2));
+        assert_ne!(whu_structured_request_key("portal", [7; 32]),
+            whu_structured_request_key("result-a", [7; 32]));
+    }
+
+    #[test]
+    fn next_page_survives_foreign_old_and_enrichment_responses_without_changing_truth() {
+        let parse = |first: usize, last: usize, title: &str| parse_whu_structured_discovery_page(
+            serde_json::json!({"info":{"total":25,"first":first,"last":last},"docs":[
+                {"pnx":{"display":{"title":[title],"type":["article"]},"control":{"recordid":[format!("record-{first}")]}}}
+            ]}).to_string().as_bytes()).unwrap();
+        let first = parse(1, 10, "First");
+        let second = parse(11, 20, "Second");
+        let third = parse(21, 25, "Third");
+        let mut accepted = vec![first.clone(), second.clone()];
+        for (window, step, response) in [
+            ("portal", 2, first.clone()),
+            ("result-a", 1, first),
+            ("result-a", 2, parse(11, 20, "Enriched second")),
+            ("result-a", 2, third),
+        ] {
+            if whu_structured_request_is_current(window, step, "result-a", 2)
+                && classify_whu_structured_page_advance(accepted.last().unwrap(), &response) == WhuStructuredPageAdvance::Advanced {
+                accepted.push(response);
+            }
+        }
+        assert_eq!(accepted.len(), 3);
+        assert_eq!(accepted.iter().map(|p| p.first_result).collect::<Vec<_>>(), vec![Some(1), Some(11), Some(21)]);
+        assert_eq!(accepted.last().unwrap().total_hits, Some(25));
+        assert_eq!(accepted.last().unwrap().has_more, Some(false));
+        // A genuinely backwards official range remains a failure, not success.
+        assert_eq!(classify_whu_structured_page_advance(&second, &parse(1, 10, "Backwards")), WhuStructuredPageAdvance::Regressed);
+        assert_eq!(accepted[1].records[0].title, "Second");
     }
 
     #[test]

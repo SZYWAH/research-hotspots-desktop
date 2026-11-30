@@ -12,12 +12,13 @@ import {
 } from "../src/lib/modelingPreview.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const [rustCore, rustDesktop, agentRuntime, desktopBridge, app, researchStore] = await Promise.all([
+const [rustCore, rustDesktop, agentRuntime, desktopBridge, app, previewRuntime, researchStore] = await Promise.all([
   readFile(path.join(root, "src-tauri/core/src/modeling_preview.rs"), "utf8"),
   readFile(path.join(root, "src-tauri/src/lib.rs"), "utf8"),
   readFile(path.join(root, "src-tauri/src/agent_runtime.rs"), "utf8"),
   readFile(path.join(root, "src/lib/desktop.ts"), "utf8"),
   readFile(path.join(root, "src/App.tsx"), "utf8"),
+  readFile(path.join(root, "src/lib/modelingPreviewRuntime.ts"), "utf8"),
   readFile(path.join(root, "src/data/researchStore.ts"), "utf8"),
 ]);
 
@@ -31,6 +32,9 @@ assert.match(agentRuntime, /modeling_permit[\s\S]*prepare_library_cluster_with_c
 assert.match(agentRuntime, /commit_tool_success_generated[\s\S]*commit_semantic_modeling_preview/);
 assert.match(desktopBridge, /operationId/);
 assert.match(desktopBridge, /listenSemanticModelingPreview/);
+assert.match(previewRuntime, /Subscribe first so no event can slip/);
+assert.match(previewRuntime, /checkpointEndedIncomplete/);
+assert.match(app, /useModelingPreviewRuntime/);
 assert.match(app, /已从后端恢复/);
 assert.match(app, /data-modeling-preview-protocol/);
 assert.match(researchStore, /应用进程已重启，先前的本地建模任务已中断/);
@@ -92,6 +96,26 @@ const paperEvent = {
 const withPaper = reduceModelingPreview(started, paperEvent);
 assert.equal(withPaper?.papers.length, 1);
 assert.equal(withPaper?.counts.paperCached, 1);
+const checkpointBatch0 = {
+  ...base,
+  sequence: 3,
+  kind: "layout-delta",
+  stage: "incremental-layout",
+  layouts: [{ entityKind: "paper", entityId: "paper-1", x: 1, y: 2, z: 3 }],
+  layoutCheckpoint: { id: 1, processed: 256, total: 512, provisional: true, batchIndex: 0, batchCount: 2 },
+};
+const checkpointPending = reduceModelingPreview(withPaper, checkpointBatch0);
+assert.equal(checkpointPending?.layouts.length, 0, "an incomplete checkpoint never exposes mixed coordinates");
+assert.equal(checkpointPending?.pendingLayoutCheckpoint?.receivedBatches.length, 1);
+const checkpointComplete = reduceModelingPreview(checkpointPending, {
+  ...checkpointBatch0,
+  sequence: 4,
+  layouts: [{ entityKind: "hotspot", entityId: "hotspot-1", x: 4, y: 5, z: 6 }],
+  layoutCheckpoint: { ...checkpointBatch0.layoutCheckpoint, batchIndex: 1 },
+});
+assert.equal(checkpointComplete?.layouts.length, 2, "all checkpoint batches publish atomically");
+assert.equal(checkpointComplete?.layoutCheckpoint?.id, 1);
+assert.equal(checkpointComplete?.pendingLayoutCheckpoint, null);
 const duplicate = reduceModelingPreview(withPaper, paperEvent);
 assert.equal(duplicate?.sequence, 2);
 assert.equal(duplicate?.counts.discardedEvents, 1);
@@ -210,6 +234,8 @@ console.log(JSON.stringify({
     "old-generation",
     "database-switch",
     "pause-resume",
+    "atomic-layout-checkpoint",
+    "incomplete-checkpoint-recovery",
     "event-gap-recovery",
     "cancelled",
     "failed",

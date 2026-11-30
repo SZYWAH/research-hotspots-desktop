@@ -45,6 +45,7 @@ const BUILD_TIME = new Date().toISOString();
 
 const mode = (process.argv[2] || "all").toLowerCase();
 const isDemoFull = mode === "demo-full";
+const isLiteOnly = mode === "lite";
 if (!["all", "full", "lite", "snapshot", "demo-full"].includes(mode)) {
   fail("Usage: node scripts/windows_release.mjs [all|full|lite|snapshot|demo-full]");
 }
@@ -71,7 +72,7 @@ async function main() {
   if (mode === "all") verifyInstallerPair();
   writeReleaseNotes(revision);
   const packagedSeedManifest = isDemoFull ? DEMO_SEED_MANIFEST : SEED_MANIFEST;
-  if (existsSync(packagedSeedManifest)) copyFileSync(packagedSeedManifest, join(OUTPUT_DIR, "default-library-manifest.json"));
+  if (!isLiteOnly && existsSync(packagedSeedManifest)) copyFileSync(packagedSeedManifest, join(OUTPUT_DIR, "default-library-manifest.json"));
   copyFileSync(MODEL_MANIFEST, join(OUTPUT_DIR, "semantic-model-manifest.json"));
   copyFileSync(MODEL_LICENSE, join(OUTPUT_DIR, "SEMANTIC_MODEL_LICENSE_MIT.txt"));
   if (isDemoFull || mode === "full" || mode === "all") {
@@ -354,19 +355,19 @@ function buildInstaller(flavor, revision, configOverride) {
   const fullSeedManifest = isDemoFull ? DEMO_SEED_MANIFEST : SEED_MANIFEST;
   if (flavor === "full" && (!existsSync(fullSeedDatabase) || !existsSync(fullSeedManifest))) fail("Full installer requires the generated default-library snapshot.");
   if (!NSIS_DIR.startsWith(TARGET_RELEASE_DIR)) fail("Refusing to clean unexpected NSIS path.");
-  // Full Demo delivery must not delete earlier user-owned installers. Select
-  // only a changed current-version artifact after this build instead.
+  // Standalone deliveries collect their new installer alongside older builds.
+  const preserveInstallers = isDemoFull || isLiteOnly;
   const previousInstallers = new Map(existsSync(NSIS_DIR)
     ? readdirSync(NSIS_DIR).filter((name) => name.toLowerCase().endsWith(".exe"))
       .map((name) => { const value = statSync(join(NSIS_DIR, name)); return [name, `${value.size}:${value.mtimeMs}`]; })
     : []);
-  if (!isDemoFull) rmSync(NSIS_DIR, { recursive: true, force: true });
+  if (!preserveInstallers) rmSync(NSIS_DIR, { recursive: true, force: true });
   const config = configOverride || `src-tauri/tauri.${flavor}.conf.json`;
   run(PNPM, ["tauri", "build", "--bundles", "nsis", "--config", config, "--no-sign"], revision);
   const candidates = existsSync(NSIS_DIR)
     ? readdirSync(NSIS_DIR).filter((name) => {
       if (!name.toLowerCase().endsWith(".exe")) return false;
-      if (!isDemoFull) return true;
+      if (!preserveInstallers) return true;
       const value = statSync(join(NSIS_DIR, name));
       return name.includes(`_${VERSION}_`) && previousInstallers.get(name) !== `${value.size}:${value.mtimeMs}`;
     }).map((name) => join(NSIS_DIR, name))
@@ -387,9 +388,9 @@ function verifyInstallerPair() {
 }
 
 function removeSelectedOutputs() {
-  if (isDemoFull) {
+  if (isDemoFull || isLiteOnly) {
     if (existsSync(OUTPUT_DIR) && readdirSync(OUTPUT_DIR).length > 0) {
-      fail(`Full Demo output already exists; preserve it and choose a new SIDERA_RELEASE_OUTPUT_DIR: ${OUTPUT_DIR}`);
+      fail(`Release output already exists; choose a new SIDERA_RELEASE_OUTPUT_DIR: ${OUTPUT_DIR}`);
     }
     return;
   }
@@ -409,6 +410,13 @@ function installerPath(flavor) {
 }
 
 function writeReleaseNotes(revision) {
+  if (isLiteOnly) {
+    const zh = `# Sidera ${VERSION} · Windows x64 Lite\n\n未签名的 Beta 预发布版，源码提交 ${revision}。\n\n- 包含本地论文库、PDF 阅读与引用定位、研究 Agent、热点星图和机构题录／摘要入口。\n- 附带便携 CPU 语义模型。Lite 可创建空白论文库或接入自己的库，安装包不含默认论文库和 OCR 模型。\n- 机构服务和模型连接按各自要求配置。缺少 Microsoft Edge WebView2 Runtime 时，安装程序需要联网下载。\n- 下载后可通过 SHA256SUMS.txt 核对安装包。\n`;
+    const en = `# Sidera ${VERSION} · Windows x64 Lite\n\nUnsigned beta prerelease built from commit ${revision}.\n\n- Includes the local paper workspace, PDF reading and citation navigation, the research Agent, the hotspot map, and an institutional metadata and abstract entry point.\n- Includes a portable CPU semantic model. Lite can create a new library or open your own. The installer does not bundle a paper collection or OCR models.\n- Configure your own model connections and institutional access as needed. Setup downloads Microsoft Edge WebView2 Runtime if it is missing.\n- Verify the installer with SHA256SUMS.txt.\n`;
+    writeFileSync(join(OUTPUT_DIR, "RELEASE_NOTES_zh-CN.md"), zh, "utf8");
+    writeFileSync(join(OUTPUT_DIR, "RELEASE_NOTES_en-US.md"), en, "utf8");
+    return;
+  }
   const manifestPath = isDemoFull ? DEMO_SEED_MANIFEST : SEED_MANIFEST;
   const manifest = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, "utf8")) : undefined;
   const snapshotZh = manifest ? `Full 默认库快照：${manifest.snapshotId}，${manifest.paperCount.toLocaleString("zh-CN")} 篇论文、${manifest.hotspotCount} 个热点、${manifest.membershipCount.toLocaleString("zh-CN")} 条归属。\n` : "";
@@ -427,10 +435,10 @@ function writeReleaseNotes(revision) {
 
 function writeBuildMetadata(revision) {
   const manifestPath = isDemoFull ? DEMO_SEED_MANIFEST : SEED_MANIFEST;
-  const manifest = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, "utf8")) : undefined;
+  const manifest = !isLiteOnly && existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, "utf8")) : undefined;
   const semanticModel = JSON.parse(readFileSync(MODEL_MANIFEST, "utf8"));
-  const ocrModel = existsSync(OCR_MANIFEST) ? JSON.parse(readFileSync(OCR_MANIFEST, "utf8")) : undefined;
-  const fullInstaller = installerPath("full");
+  const ocrModel = !isLiteOnly && existsSync(OCR_MANIFEST) ? JSON.parse(readFileSync(OCR_MANIFEST, "utf8")) : undefined;
+  const selectedInstaller = installerPath(isLiteOnly ? "lite" : "full");
   writeFileSync(join(OUTPUT_DIR, "BUILD_METADATA.json"), `${JSON.stringify({
     artifactKind: isDemoFull ? "internal-demo" : "release-candidate",
     appVersion: VERSION,
@@ -447,10 +455,10 @@ function writeBuildMetadata(revision) {
     ocrModelId: ocrModel?.modelId ?? null,
     ocrModelRevision: ocrModel?.modelRevision ?? null,
     ocrManifestSha256: ocrModel ? sha256(OCR_MANIFEST) : null,
-    installerFile: existsSync(fullInstaller) ? fullInstaller.split(/[\\/]/).at(-1) : null,
-    installerBytes: existsSync(fullInstaller) ? statSync(fullInstaller).size : null,
-    installerSha256: existsSync(fullInstaller) ? sha256(fullInstaller) : null,
-    fullResources: ["default-library", "semantic-cpu-portable", "semantic-directml", "pp-ocrv5-mobile-det-rec"],
+    installerFile: existsSync(selectedInstaller) ? selectedInstaller.split(/[\\/]/).at(-1) : null,
+    installerBytes: existsSync(selectedInstaller) ? statSync(selectedInstaller).size : null,
+    installerSha256: existsSync(selectedInstaller) ? sha256(selectedInstaller) : null,
+    fullResources: isLiteOnly ? [] : ["default-library", "semantic-cpu-portable", "semantic-directml", "pp-ocrv5-mobile-det-rec"],
     liteResources: ["semantic-cpu-portable"],
   }, null, 2)}\n`, "utf8");
 }

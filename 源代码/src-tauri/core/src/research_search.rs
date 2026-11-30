@@ -545,6 +545,8 @@ pub struct SideraResearchSearchLifecycleEvent {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SideraResearchSearchState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::institution_agent::InstitutionTaskOwner>,
     pub displayed_snapshot: Option<ResearchSearchRun>,
     pub active_attempt: Option<SideraResearchSearchAttempt>,
     pub last_failure: Option<SideraResearchSearchFailure>,
@@ -564,6 +566,7 @@ pub struct ResearchSearchStore {
 pub type ResearchSearchOrchestrator = ResearchSearchStore;
 
 impl ResearchSearchStore {
+    pub fn set_owner(&mut self, owner: Option<crate::institution_agent::InstitutionTaskOwner>) { self.state.owner = owner; }
     pub fn begin(
         &mut self,
         request: LiteratureSearchRequest,
@@ -1539,7 +1542,12 @@ fn normalize_record(
         .provider_record_id
         .as_deref()
         .and_then(|value| clean_text(value, 200));
-    let canonical_url = canonical_http_url(&record.detail_url);
+    let canonical_url = if connector_id == WHU_ACADEMIC_DISCOVERY_V2_CONNECTOR_ID {
+        crate::whu_record_navigation::validate_whu_record_reading_url(&record.detail_url)
+            .ok().map(|target| target.url)
+    } else {
+        canonical_http_url(&record.detail_url)
+    };
     if doi.is_none()
         && provider_record_id.is_none()
         && canonical_url.is_none()
@@ -2063,6 +2071,37 @@ fn append_unique(target: &mut Vec<String>, incoming: Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whu_record_navigation_does_not_replace_candidates_or_change_dedupe_and_truth() {
+        let page = crate::whu_structured_discovery::parse_whu_structured_discovery_page(include_bytes!("../tests/fixtures/whu_record_navigation.json")).unwrap();
+        let mut missing = page.records.clone();
+        for record in &mut missing { record.detail_url.clear(); }
+        let (before, before_report) = normalize_connector_result(&LiteratureSearchRequest::whu("navigation"), result(missing));
+        let (after, after_report) = normalize_connector_result(&LiteratureSearchRequest::whu("navigation"), result(page.records));
+        assert_eq!(before.len(), 3);
+        assert_eq!(before.iter().map(|item| &item.id).collect::<Vec<_>>(), after.iter().map(|item| &item.id).collect::<Vec<_>>());
+        assert_eq!(before_report.records_received, after_report.records_received);
+        for (before, after) in before.iter().zip(&after) {
+            assert_eq!(before.abstract_text, after.abstract_text);
+            assert_eq!(before.doi, after.doi);
+            assert_eq!(before.provider_record_id, after.provider_record_id);
+            assert_eq!(before.retrieval_position, after.retrieval_position);
+            assert_eq!(before.full_text_status, after.full_text_status);
+            assert!(after.full_text_locator.is_none());
+        }
+        assert!(after[0].detail_locator.is_some());
+        assert!(after[1].detail_locator.is_none());
+        let mut merged_before = Vec::new(); let mut merged_after = Vec::new();
+        let before_outcome = merge_candidates(&mut merged_before, before.into_iter(), 40);
+        let after_outcome = merge_candidates(&mut merged_after, after.into_iter(), 40);
+        assert_eq!(before_outcome, after_outcome);
+        assert_eq!(merged_before.len(), 2);
+        assert_eq!(merged_before.iter().map(|item| &item.id).collect::<Vec<_>>(), merged_after.iter().map(|item| &item.id).collect::<Vec<_>>());
+        let serialized = serde_json::to_string(&merged_after).unwrap();
+        assert!(!serialized.contains("https://"));
+        assert!(!serialized.contains("webservices"));
+    }
 
     #[test]
     fn fair_page_budget_reserves_capacity_for_remaining_facets() {
@@ -2882,23 +2921,25 @@ mod tests {
         item.full_text_url = Some(
             "https://provider.example/fulltext/secret.pdf?download=1&session_id=hidden".to_string(),
         );
+        // Non-WHU identity canonicalization remains unchanged. WHU's reading
+        // target is separately and more strictly rejected below.
+        assert_eq!(canonical_http_url(&item.detail_url).as_deref(), Some("https://provider.example/record/secret?record=42"));
         let (candidates, _) =
             normalize_connector_result(&LiteratureSearchRequest::whu("secure"), result(vec![item]));
         let candidate = &candidates[0];
-        assert!(candidate.canonical_url.is_some());
+        // WHU reading navigation rejects the whole unsafe/off-site URL instead
+        // of turning a credential-bearing vendor URL into a record locator.
+        assert!(candidate.canonical_url.is_none());
         assert!(candidate.full_text_url.is_some());
         assert_eq!(
             candidate.canonical_url.as_deref(),
-            Some("https://provider.example/record/secret?record=42")
+            None
         );
         assert_eq!(
             candidate.full_text_url.as_deref(),
             Some("https://provider.example/fulltext/secret.pdf?download=1")
         );
-        assert!(candidate
-            .detail_locator
-            .as_deref()
-            .is_some_and(|value| value.starts_with("research-detail-")));
+        assert!(candidate.detail_locator.is_none());
         assert!(candidate
             .full_text_locator
             .as_deref()
@@ -2907,7 +2948,7 @@ mod tests {
         let serialized = serde_json::to_string(candidate).unwrap();
         assert!(!serialized.contains("https://"));
         assert!(!serialized.contains("ticket"));
-        assert!(serialized.contains("\"detailLocator\":\"research-detail-"));
+        assert!(serialized.contains("\"detailLocator\":null"));
         assert!(serialized.contains("\"fullTextLocator\":\"research-full-text-"));
     }
 

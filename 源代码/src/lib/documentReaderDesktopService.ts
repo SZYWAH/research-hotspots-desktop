@@ -43,10 +43,14 @@ import type {
 import {
   createBundledPdfJsAdapter,
   parseWithBundledPdfJs,
+  validateStagedPdfWithBundledPdfJs,
+  type StagedPdfValidation,
   type BundledPdfJsModule,
   type DocumentPdfAdapter,
   type DocumentPdfParseTransport,
 } from "./documentPdfJsAdapter";
+import { createDocumentParseQueue, withNativeTextPreparationDeadline,
+  type DocumentParseLease } from "./documentParseQueue";
 
 type ReaderCompositionOptions = {
   loadPdfJs: () => Promise<BundledPdfJsModule>;
@@ -70,7 +74,6 @@ type ParseFence = {
 
 const MANIFEST_CACHE_LIMIT = 8;
 const RUN_CACHE_LIMIT = 16;
-const ACTIVE_PARSE_LIMIT = 4;
 
 function documentOcrUploadUri(uploadUrl: string) {
   const parsed = new URL(uploadUrl);
@@ -155,13 +158,14 @@ function createLazyPdfAdapter(loadPdfJs: () => Promise<BundledPdfJsModule>): Doc
 export function createDesktopDocumentReaderComposition(options: ReaderCompositionOptions): {
   service: DocumentReaderService;
   pdfAdapter: DocumentPdfAdapter;
+  validateStagedPdf: (contentUri: string, byteSize: number, signal?: AbortSignal) => Promise<StagedPdfValidation>;
 } {
   const manifestCache = new Map<string, CachedManifest>();
   const runFences = new Map<string, ParseFence>();
   const terminalParseSnapshots = new Map<string, DocumentParseSnapshot>();
-  const parseControllersByVersion = new Map<string, AbortController>();
-  const parseControllersByRun = new Map<string, AbortController>();
   const parseStartRequestsByVersion = new Map<string, Promise<DocumentParseSnapshot>>();
+  const manualParseLeases = new Map<string, { key: string; lease: DocumentParseLease }>();
+  const nativePreparationFailures = new Map<string, unknown>();
   const cancelRequests = new Map<string, Promise<DocumentParseSnapshot>>();
   let pdfJsRequest: Promise<BundledPdfJsModule> | undefined;
   const loadPdfJs = () => {
@@ -172,33 +176,6 @@ export function createDesktopDocumentReaderComposition(options: ReaderCompositio
         throw error;
       });
     return pdfJsRequest;
-  };
-
-  const releaseParseController = (controller: AbortController) => {
-    for (const [key, current] of parseControllersByVersion) {
-      if (current === controller) parseControllersByVersion.delete(key);
-    }
-    for (const [key, current] of parseControllersByRun) {
-      if (current === controller) parseControllersByRun.delete(key);
-    }
-  };
-
-  const rememberVersionController = (key: string, controller: AbortController) => {
-    const existing = parseControllersByVersion.get(key);
-    existing?.abort();
-    if (existing) releaseParseController(existing);
-    while (parseControllersByVersion.size >= ACTIVE_PARSE_LIMIT) {
-      const oldest = parseControllersByVersion.values().next().value as AbortController | undefined;
-      if (!oldest) break;
-      oldest.abort();
-      releaseParseController(oldest);
-    }
-    parseControllersByVersion.set(key, controller);
-  };
-
-  const rememberRunController = (runId: string, controller: AbortController) => {
-    parseControllersByRun.delete(runId);
-    parseControllersByRun.set(runId, controller);
   };
 
   const toPublicManifest = async (
@@ -212,9 +189,14 @@ export function createDesktopDocumentReaderComposition(options: ReaderCompositio
       paperId: target.paperId,
     });
     throwIfAborted(signal);
+    const exactVersion = documentSnapshot.versions.find((version) => version.id === raw.version.id);
+    if (documentSnapshot.projectId !== target.projectId || documentSnapshot.paperId !== target.paperId
+      || !exactVersion || exactVersion.sha256 !== raw.version.sha256
+      || exactVersion.byteSize !== raw.version.byteSize) throw new Error("SIDERA_DOCUMENT_VERSION_IDENTITY_MISMATCH");
     const pageCount = raw.parse?.expectedPageCount
       ?? (raw.pages.length > 0 ? Math.max(...raw.pages.map((page) => page.pageIndex)) + 1 : 1);
-    const parseState = raw.parse?.state ?? "stale";
+    const parseState = raw.parse && raw.parse.documentSha256 === raw.version.sha256
+      && raw.parse.parserVersion === options.parserVersion ? raw.parse.state : "stale";
     if (raw.parse && (raw.parse.state === "queued" || raw.parse.state === "running")) {
       lruSet(runFences, raw.parse.runId, {
         runId: raw.parse.runId,
@@ -264,8 +246,6 @@ export function createDesktopDocumentReaderComposition(options: ReaderCompositio
     lruSet(terminalParseSnapshots, snapshot.runId, snapshot, RUN_CACHE_LIMIT);
     runFences.delete(snapshot.runId);
     cancelRequests.delete(snapshot.runId);
-    const controller = parseControllersByRun.get(snapshot.runId);
-    if (controller) releaseParseController(controller);
     return snapshot;
   };
 
@@ -275,7 +255,6 @@ export function createDesktopDocumentReaderComposition(options: ReaderCompositio
   ) => {
     const terminal = lruGet(terminalParseSnapshots, fence.runId);
     if (terminal) return Promise.resolve(terminal);
-    parseControllersByRun.get(fence.runId)?.abort();
     const current = cancelRequests.get(fence.runId);
     if (current) return current;
     const request = cancelDocumentParse({ ...commonInput(target), ...fence })
@@ -320,6 +299,35 @@ export function createDesktopDocumentReaderComposition(options: ReaderCompositio
     },
   });
 
+  type ParseJob = { target: DocumentReaderTarget & { versionId: string }; manifest: DocumentReaderManifest; key: string };
+  const parseJob = (target: DocumentReaderTarget & { versionId: string }): ParseJob => {
+    const cached = lruGet(manifestCache, targetKey(target));
+    if (!cached) throw new Error("SIDERA_DOCUMENT_READER_MANIFEST_REQUIRED");
+    const manifest = structuredClone(cached.publicManifest);
+    const version = manifest.versions.find((item) => item.id === target.versionId);
+    if (!version || manifest.documentVersionId !== target.versionId
+      || manifest.projectId !== target.projectId || manifest.paperId !== target.paperId) {
+      throw new Error("SIDERA_DOCUMENT_VERSION_IDENTITY_MISMATCH");
+    }
+    return { target: { ...target }, manifest,
+      key: [targetKey(target), version.sha256, options.parserVersion].join("\u0000") };
+  };
+  const parseQueue = createDocumentParseQueue<ParseJob>(async (job, signal, progress) => {
+    try {
+      throwIfAborted(signal);
+      const pdfjs = await loadPdfJs();
+      throwIfAborted(signal);
+      const result = await parseWithBundledPdfJs({ pdfjs, manifest: job.manifest,
+        parserVersion: options.parserVersion, transport: parseTransport(job.target),
+        signal, onProgress: progress, cancelOnAbort: true });
+      nativePreparationFailures.delete(job.key);
+      return result;
+    } catch (error) {
+      if (!signal.aborted || !parseQueue.isLive(job.key)) lruSet(nativePreparationFailures, job.key, error, RUN_CACHE_LIMIT);
+      throw error;
+    }
+  });
+
   const service: DocumentReaderService = {
     async loadManifest(target, signal) {
       let versionId = target.versionId;
@@ -336,6 +344,8 @@ export function createDesktopDocumentReaderComposition(options: ReaderCompositio
       throwIfAborted(signal);
       const desktopManifest = await getDocumentReaderManifest(commonInput(resolvedTarget));
       throwIfAborted(signal);
+      if (desktopManifest.projectId !== target.projectId || desktopManifest.paperId !== target.paperId
+        || desktopManifest.version.id !== versionId) throw new Error("SIDERA_DOCUMENT_VERSION_IDENTITY_MISMATCH");
       if (!desktopManifest.resourceUri.startsWith("sidera-document://localhost/version/")) {
         throw new Error("SIDERA_DOCUMENT_READER_URI_INVALID");
       }
@@ -617,48 +627,50 @@ export function createDesktopDocumentReaderComposition(options: ReaderCompositio
       const versionKey = targetKey(target);
       const existingStart = parseStartRequestsByVersion.get(versionKey);
       if (existingStart) return existingStart;
-      const cached = lruGet(manifestCache, versionKey);
-      if (!cached) throw new Error("SIDERA_DOCUMENT_READER_MANIFEST_REQUIRED");
-      const controller = new AbortController();
-      rememberVersionController(versionKey, controller);
-
-      let resolveStarted!: (snapshot: DocumentParseSnapshot) => void;
-      let rejectStarted!: (error: Error) => void;
-      const started = new Promise<DocumentParseSnapshot>((resolve, reject) => {
-        resolveStarted = resolve;
-        rejectStarted = reject;
-      });
-      parseStartRequestsByVersion.set(versionKey, started);
-      let didStart = false;
-      void loadPdfJs().then((pdfjs) => parseWithBundledPdfJs({
-        pdfjs,
-        manifest: cached.publicManifest,
-        parserVersion: options.parserVersion,
-        transport: parseTransport(target),
-        signal: controller.signal,
-        onProgress(snapshot) {
-          if (!didStart && snapshot.runId) {
-            didStart = true;
-            rememberRunController(snapshot.runId, controller);
-            resolveStarted(snapshot);
-          }
-        },
-      })).catch((error) => {
-        const normalized = error instanceof Error ? error : new Error(String(error));
-        if (!didStart) rejectStarted(normalized);
-        if (
-          !controller.signal.aborted
-          && !(normalized instanceof DOMException && normalized.name === "AbortError")
-        ) {
-          options.onParseError?.(normalized);
+      const job = parseJob(target);
+      nativePreparationFailures.delete(job.key);
+      const lease = parseQueue.acquire(job.key, job);
+      manualParseLeases.set(versionKey, { key: job.key, lease });
+      parseStartRequestsByVersion.set(versionKey, lease.started);
+      void lease.completed.catch((error: unknown) => {
+        if (!(error instanceof DOMException && error.name === "AbortError")) {
+          options.onParseError?.(error instanceof Error ? error : new Error(String(error)));
         }
       }).finally(() => {
-        releaseParseController(controller);
-        if (parseStartRequestsByVersion.get(versionKey) === started) {
-          parseStartRequestsByVersion.delete(versionKey);
-        }
+        if (manualParseLeases.get(versionKey)?.lease === lease) manualParseLeases.delete(versionKey);
+        if (parseStartRequestsByVersion.get(versionKey) === lease.started) parseStartRequestsByVersion.delete(versionKey);
       });
-      return started;
+      return lease.started;
+    },
+    async prepareNativeText(target, signal, onProgress) {
+      let job: ParseJob | undefined;
+      try {
+        return await withNativeTextPreparationDeadline(async (ownedSignal) => {
+          await service.loadManifest(target, ownedSignal);
+          throwIfAborted(ownedSignal);
+          job = parseJob(target);
+          const cached = lruGet(manifestCache, targetKey(target));
+          if (cached?.parseSnapshot && job.manifest.parserVersion === options.parserVersion
+            && (job.manifest.parseState === "ready" || job.manifest.parseState === "needs-ocr")) {
+            return cached.parseSnapshot;
+          }
+          if (parseQueue.isLive(job.key)) {
+            return parseQueue.acquire(job.key, job, { signal: ownedSignal, onProgress }).completed;
+          }
+          if (target.retry) nativePreparationFailures.delete(job.key);
+          else {
+            const failure = lruGet(nativePreparationFailures, job.key);
+            if (failure !== undefined) throw failure;
+            if (["failed", "cancelled"].includes(job.manifest.parseState)) {
+              throw new Error("文字准备此前失败或已取消，请手动重试。");
+            }
+          }
+          return parseQueue.acquire(job.key, job, { signal: ownedSignal, onProgress }).completed;
+        }, signal);
+      } catch (error) {
+        if (job && !parseQueue.isLive(job.key)) lruSet(nativePreparationFailures, job.key, error, RUN_CACHE_LIMIT);
+        throw error;
+      }
     },
     async loadParseSnapshot(target, signal) {
       let runId = target.runId;
@@ -682,8 +694,19 @@ export function createDesktopDocumentReaderComposition(options: ReaderCompositio
         : rememberTerminalSnapshot(publicSnapshot);
     },
     async cancelParse(target) {
+      const versionKey = targetKey(target);
+      const manual = manualParseLeases.get(versionKey);
+      if (manual) {
+        manualParseLeases.delete(versionKey); parseStartRequestsByVersion.delete(versionKey);
+        manual.lease.cancel();
+        return { documentVersionId: target.versionId, runId: target.runId, state: "cancelled",
+          pagesProcessed: 0, pageCount: 0, message: "已停止本次解析请求；其他调用者的任务不受影响。" };
+      }
       if (!target.runId) throw new Error("SIDERA_DOCUMENT_PARSE_RUN_ID_REQUIRED");
-      parseControllersByRun.get(target.runId)?.abort();
+      const job = parseJob(target);
+      if (parseQueue.isLive(job.key)) return { documentVersionId: target.versionId,
+        runId: target.runId, state: "cancelled", pagesProcessed: 0, pageCount: 0,
+        message: "本次未拥有运行任务，不会停止其他调用者。" };
       const terminal = lruGet(terminalParseSnapshots, target.runId);
       if (terminal) return terminal;
       const fence = lruGet(runFences, target.runId);
@@ -716,5 +739,6 @@ export function createDesktopDocumentReaderComposition(options: ReaderCompositio
   return {
     service,
     pdfAdapter: createLazyPdfAdapter(loadPdfJs),
+    validateStagedPdf: async (contentUri, byteSize, signal) => validateStagedPdfWithBundledPdfJs(await loadPdfJs(), contentUri, byteSize, signal),
   };
 }

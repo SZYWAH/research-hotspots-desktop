@@ -124,7 +124,9 @@ for (const marker of [
   "SHA-256",
   "登录数据库 SSO",
   "登录我的图书馆",
-  "不会自动入库、解析或调用 AI Provider",
+  // Explicit review now reuses the workbench; ordinary browsing/search still
+  // performs no automatic paper-library write or model call.
+  "所选结果可加入独立审查库，但不会写入主论文库或调用 AI Provider",
 ]) {
   assert.ok(app.includes(marker), marker);
 }

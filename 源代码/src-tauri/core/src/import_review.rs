@@ -1337,6 +1337,10 @@ fn build_in_memory_candidate(
         .canonical_locator
         .as_deref()
         .and_then(crate::research_search::canonicalize_identity_url);
+    if source.provenance.get("officialReadingNavigation").and_then(serde_json::Value::as_bool) == Some(true) {
+        candidate.canonical_locator = source.provenance.get("officialReadingUrl").and_then(serde_json::Value::as_str)
+            .and_then(|url| crate::whu_record_navigation::validate_whu_record_reading_url(url).ok()).map(|target| target.url);
+    }
     candidate.record_type = clean_optional(source.record_type);
     candidate.source = clean_optional(source.source);
     candidate.full_text = source.full_text.map(|value| SideraImportFullText {
@@ -2146,6 +2150,30 @@ mod tests {
             query: "machine learning".to_string(),
             candidates,
         }
+    }
+
+    #[test]
+    fn single_acquisition_reading_route_does_not_replace_canonical_identity() {
+        let root = root("single-navigation");
+        let library = root.join("research-hotspots-v7.sqlite");
+        seed_library(&library);
+        let store = root.join("review.sqlite");
+        let mut source = normalized_candidate("result-1", "Known Paper");
+        let identity = source.canonical_locator.clone();
+        let reading = "https://whu-primo.hosted.exlibrisgroup.com.cn/primo-explore/fulldisplay?docid=TN_fixture&context=PC&vid=fixture-view";
+        source.provenance = serde_json::json!({ "officialReadingNavigation": true, "officialReadingUrl": reading });
+        let batch = create_review_batch_from_candidates(&store, &library, "p", memory_input(10, vec![source])).unwrap();
+        let row = &batch.candidates[0];
+        assert_eq!(row.canonical_locator, Some(crate::whu_record_navigation::validate_whu_record_reading_url(reading).unwrap().url));
+        assert_eq!(row.canonical_url, identity.as_deref().and_then(crate::research_search::canonicalize_identity_url));
+        assert_eq!(row.doi.as_deref(), Some("10.1/known"));
+        let mut no_link = normalized_candidate("result-2", "Known Paper");
+        no_link.provenance = serde_json::json!({ "officialReadingNavigation": true, "officialReadingUrl": null });
+        let no_link = create_review_batch_from_candidates(&store, &library, "p", memory_input(11, vec![no_link])).unwrap();
+        assert!(no_link.candidates[0].canonical_locator.is_none());
+        assert!(no_link.candidates[0].canonical_url.is_some());
+        assert!(no_link.candidates[0].abstract_text.is_some());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

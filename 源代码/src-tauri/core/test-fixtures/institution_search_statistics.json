@@ -1,0 +1,30 @@
+[
+  {
+    "name": "partial-40-of-49-across-23-providers",
+    "status": "partial",
+    "returnedCandidates": 40,
+    "truth": { "resultLimit": 40, "limitReached": true, "targetReached": true, "hasMore": true, "pagesScanned": 9, "recordsReceived": 90, "recordsAccepted": 49, "duplicatesMerged": 0, "totalHits": 577261, "coverage": 23, "completionReason": "result-limit", "orderBasis": "source-return-order" },
+    "expectedSummary": "本次检索执行已结束，当前为部分结果。已扫描 9 页，接收 90 条来源记录，筛选接受 49 条（合并及展示上限前），本次返回 40 条候选。已识别 23 个不同来源；这不是文献覆盖率。来源报告命中总量 577261 条。仍有更多结果。本次返回受 40 条展示上限影响。"
+  },
+  {
+    "name": "unidentified-providers-and-unknown-pagination",
+    "status": "partial",
+    "returnedCandidates": 1,
+    "truth": { "resultLimit": 40, "limitReached": false, "targetReached": false, "hasMore": null, "pagesScanned": 1, "recordsReceived": 1, "recordsAccepted": 1, "duplicatesMerged": 0, "totalHits": null, "coverage": 0, "completionReason": "partial-failure", "orderBasis": "source-return-order" },
+    "expectedSummary": "本次检索执行已结束，当前为部分结果。已扫描 1 页，接收 1 条来源记录，筛选接受 1 条（合并及展示上限前），本次返回 1 条候选。未识别可计数的来源标识；不能据此计算文献覆盖率。来源未提供命中总量。是否仍有更多结果未确认。"
+  },
+  {
+    "name": "explicit-zero-is-not-unknown-or-topic-coverage",
+    "status": "complete",
+    "returnedCandidates": 0,
+    "truth": { "resultLimit": 40, "limitReached": false, "targetReached": false, "hasMore": false, "pagesScanned": 1, "recordsReceived": 0, "recordsAccepted": 0, "duplicatesMerged": 0, "totalHits": 0, "coverage": 0, "completionReason": "explicit-zero-results", "orderBasis": "source-return-order" },
+    "expectedSummary": "本次检索执行已结束，本次来源范围的结果已返回。已扫描 1 页，接收 0 条来源记录，筛选接受 0 条（合并及展示上限前），本次返回 0 条候选。未识别可计数的来源标识；不能据此计算文献覆盖率。来源报告命中总量 0 条。来源报告没有更多结果；不代表全领域文献已穷尽。"
+  },
+  {
+    "name": "deduplication-with-100-option-not-a-display-limit",
+    "status": "complete",
+    "returnedCandidates": 2,
+    "truth": { "resultLimit": 100, "limitReached": false, "targetReached": false, "hasMore": false, "pagesScanned": 1, "recordsReceived": 5, "recordsAccepted": 5, "duplicatesMerged": 3, "totalHits": 5, "coverage": 2, "completionReason": "source-exhausted", "orderBasis": "source-return-order" },
+    "expectedSummary": "本次检索执行已结束，本次来源范围的结果已返回。已扫描 1 页，接收 5 条来源记录，筛选接受 5 条（合并及展示上限前），本次返回 2 条候选。已识别 2 个不同来源；这不是文献覆盖率。来源报告命中总量 5 条。来源报告没有更多结果；不代表全领域文献已穷尽。"
+  }
+]

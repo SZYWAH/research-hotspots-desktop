@@ -1618,10 +1618,12 @@ fn insert_source_record(
         .map(|value| clean_string(&value.connector_version))
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| IMPORT_COMMIT_ENGINE_VERSION.to_string());
+    let explicit_navigation = candidate.provenance.as_ref().is_some_and(|value|
+        value.payload.get("officialReadingNavigation").and_then(serde_json::Value::as_bool) == Some(true));
     let canonical_locator = candidate
         .canonical_locator
         .as_deref()
-        .or(candidate.canonical_url.as_deref())
+        .or_else(|| if explicit_navigation { None } else { candidate.canonical_url.as_deref() })
         .and_then(sanitize_source_locator);
     let provenance = candidate
         .provenance
@@ -2642,6 +2644,48 @@ mod tests {
 
     fn prepare(context: SideraImportCommitContext) -> SideraImportCommitPreview {
         prepare_import_commit(SideraImportCommitPrepareInput { context }).expect("preview")
+    }
+
+    #[test]
+    fn single_acquisition_commit_keeps_exact_reading_route_or_explicitly_unavailable() {
+        let reading = "https://whu-primo.hosted.exlibrisgroup.com.cn/primo-explore/fulldisplay?docid=TN_fixture&context=PC&vid=fixture-view";
+        for has_link in [true, false] {
+            let root = root(if has_link { "single-linked" } else { "single-no-link" });
+            let library = root.join("research-hotspots-v7.sqlite");
+            setup_library(&library);
+            let mut candidate = normalized_candidate("online-single", "Single reviewed paper", Some("10.1000/single"), Some("official-1"));
+            candidate.provenance = serde_json::json!({
+                "searchCandidateId": "online-single", "officialReadingNavigation": true,
+                "officialReadingUrl": if has_link { Some(reading) } else { None },
+            });
+            let batch = create_batch(&root, &library, "single-search", vec![candidate]);
+            let decided = decide(&root, &batch, 0, SideraImportDecisionKind::AcceptNew, None);
+            let context = context(&root, &library, &decided.id);
+            let preview = prepare(context.clone());
+            let result = execute_import_commit(execute_input(context, &preview, "single-confirm")).unwrap();
+            let item = &result.items[0];
+            let paper_id = item.paper_id.as_ref().unwrap();
+            let source_record_id = item.source_record_id.as_ref().unwrap();
+            let matched = crate::document_store::resolve_exact_source_record_match(crate::document_store::SideraSourceRecordMatchInput {
+                library_database: library.clone(), project_id: "p".to_string(), paper_id: paper_id.clone(),
+                search_candidate_id: Some("online-single".to_string()), provider_record_id: None, canonical_locator: None, source_database: None,
+            }, source_record_id).unwrap();
+            assert_eq!(&matched, source_record_id);
+            let route = crate::document_store::resolve_paper_source_route(crate::document_store::SideraPaperSourceRouteQuery {
+                library_database: library.clone(), project_id: "p".to_string(), paper_id: paper_id.clone(), source_record_id: source_record_id.clone(),
+            });
+            if has_link {
+                assert_eq!(route.unwrap().url, crate::whu_record_navigation::validate_whu_record_reading_url(reading).unwrap().url);
+            } else {
+                assert!(route.is_err(), "missing official link must not fall back to canonical identity URL");
+            }
+            let connection = Connection::open(&library).unwrap();
+            let (doi, abstract_text): (String, String) = connection.query_row("SELECT doi,abstract FROM papers WHERE id=?1", [paper_id], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            assert_eq!(doi, "10.1000/single");
+            assert_eq!(abstract_text, "Candidate abstract");
+            drop(connection);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

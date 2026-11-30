@@ -125,7 +125,7 @@ assert.match(adapter, /textDiv\.dataset\.endOffsetUtf16/);
 assert.match(adapter, /convertToViewportRectangle/);
 assert.match(adapter, /viewportRectangle\(/);
 assert.match(adapter, /const isHandoffAbort = signal\?\.aborted/);
-assert.match(adapter, /if \(!isHandoffAbort\) \{[\s\S]{0,160}transport\.cancel/);
+assert.match(adapter, /if \(!isHandoffAbort \|\| input\.cancelOnAbort\) \{[\s\S]{0,160}transport\.cancel/);
 assert.match(adapter, /function textLayerBoxSize\(viewport: PdfJsViewport\)/);
 assert.match(adapter, /rotation === 90 \|\| rotation === 270[\s\S]{0,100}width: viewport\.height, height: viewport\.width/);
 assert.match(adapter, /container\.style\.width = `\$\{textLayerBox\.width\}px`/);

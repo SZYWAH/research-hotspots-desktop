@@ -80,7 +80,7 @@ check(
   initialErrorSource.indexOf("isMissingImmersiveVisualSource(message)")
       < initialErrorSource.indexOf("!sideraSplashMountedRef.current")
     && initialErrorSource.includes("setSideraStaticBackground(true)")
-    && agentSource.includes("forceStaticBackground ? (")
+    && /forceStaticBackground(?: \|\| backgroundSuspended)? \? \(/.test(agentSource)
     && agentSource.includes("agent-dual-page__static-background"),
   "A newly selected library without a visual source can still enter the existing static compatibility background after boot.",
 );

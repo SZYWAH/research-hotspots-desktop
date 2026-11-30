@@ -369,6 +369,11 @@ export type DocumentReaderService = {
   startParse: (
     input: DocumentReaderTarget & { versionId: string },
   ) => Promise<DocumentParseSnapshot>;
+  prepareNativeText?: (
+    input: DocumentReaderTarget & { versionId: string; retry?: boolean },
+    signal?: AbortSignal,
+    onProgress?: (snapshot: DocumentParseSnapshot) => void,
+  ) => Promise<DocumentParseSnapshot>;
   loadParseSnapshot: (
     input: DocumentReaderTarget & { versionId: string; runId?: string },
     signal?: AbortSignal,

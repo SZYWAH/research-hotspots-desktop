@@ -2229,6 +2229,14 @@ pub(crate) fn evidence_anchor_from_page(
             }
             let selected_start = start_offset_utf16.max(span.start_offset_utf16);
             let selected_end = end_offset_utf16.min(span.end_offset_utf16);
+            // PDF.js spacing items can have no drawable height. Keep the
+            // original quote/offsets, but do not turn those items into boxes.
+            if (span.width == 0.0 || span.height == 0.0)
+                && utf16_slice(&page.text, selected_start, selected_end)
+                    .is_some_and(|text| text.trim().is_empty())
+            {
+                return None;
+            }
             let leading_ratio =
                 selected_start.saturating_sub(span.start_offset_utf16) as f64 / span_length as f64;
             let selected_ratio =
@@ -3551,6 +3559,165 @@ mod tests {
             evidence_anchor_from_page(&page, 1, 2).unwrap_err(),
             "SIDERA_DOCUMENT_EVIDENCE_ANCHOR_INVALID"
         );
+    }
+
+    #[test]
+    fn evidence_rects_skip_empty_spacing_without_changing_utf16_quote_or_identity() {
+        for source_kind in ["native", "ocr"] {
+            let text = "A🧠 \t\u{00a0}\nBC";
+            let page = SideraDocumentPageText {
+                document_version_id: "version-1".into(),
+                document_sha256: "a".repeat(64),
+                page_index: 1,
+                page_label: "2".into(),
+                source_kind: source_kind.into(),
+                text: text.into(),
+                text_sha256: sha256_hex(text.as_bytes()),
+                text_length_utf16: 9,
+                spans: [
+                    ("A🧠", 0, 3, 0.1, 0.1, 0.04),
+                    (" ", 3, 4, 0.2, 0.01, 0.0),
+                    ("\t", 4, 5, 0.21, 0.0, 0.04),
+                    ("\u{00a0}", 5, 6, 0.21, 0.01, 0.0),
+                    ("\n", 6, 7, 0.22, 0.0, 0.0),
+                    ("BC", 7, 9, 0.23, 0.1, 0.04),
+                ]
+                .into_iter()
+                .map(
+                    |(text, start, end, x, width, height)| SideraDocumentPageTextSpan {
+                        text: text.into(),
+                        start_offset_utf16: start,
+                        end_offset_utf16: end,
+                        x,
+                        y: 0.2,
+                        width,
+                        height,
+                    },
+                )
+                .collect(),
+            };
+            let anchor = evidence_anchor_from_page(&page, 1, 8).unwrap();
+            assert_eq!(anchor.quote, "🧠 \t\u{00a0}\nB");
+            assert_eq!(anchor.quote_sha256, sha256_hex(anchor.quote.as_bytes()));
+            assert_eq!(anchor.rects.len(), 2);
+            assert!((anchor.rects[0].width - 0.1 * 2.0 / 3.0).abs() < 1e-12);
+            assert!((anchor.rects[1].width - 0.05).abs() < 1e-12);
+            assert_eq!(page.spans.len(), 6);
+            let mut drawable_spacing = page.clone();
+            for span in &mut drawable_spacing.spans {
+                span.width = span.width.max(0.01);
+                span.height = span.height.max(0.04);
+            }
+            let prior_geometry = evidence_anchor_from_page(&drawable_spacing, 1, 8).unwrap();
+            assert_eq!(anchor.id, prior_geometry.id);
+            assert_eq!(anchor.quote, prior_geometry.quote);
+            assert_eq!(anchor.quote_sha256, prior_geometry.quote_sha256);
+            assert_eq!(prior_geometry.rects.len(), 6);
+        }
+    }
+
+    #[test]
+    fn evidence_rects_do_not_invent_geometry_for_non_whitespace_text() {
+        let page = SideraDocumentPageText {
+            document_version_id: "version-1".into(),
+            document_sha256: "a".repeat(64),
+            page_index: 0,
+            page_label: "1".into(),
+            source_kind: "native".into(),
+            text: "X".into(),
+            text_sha256: sha256_hex(b"X"),
+            text_length_utf16: 1,
+            spans: vec![SideraDocumentPageTextSpan {
+                text: "X".into(),
+                start_offset_utf16: 0,
+                end_offset_utf16: 1,
+                x: 0.1,
+                y: 0.2,
+                width: 0.1,
+                height: 0.0,
+            }],
+        };
+        let anchor = evidence_anchor_from_page(&page, 0, 1).unwrap();
+        assert_eq!(anchor.quote, "X");
+        // The reader must still report invalid real-text geometry, not draw a guessed box.
+        assert_eq!(anchor.rects[0].height, 0.0);
+    }
+
+    #[test]
+    fn stored_spacing_is_retained_and_legacy_evidence_revalidates_without_reparse() {
+        let (root, reader, sha) = fixture();
+        let started = start_document_parse(SideraDocumentParseStartInput {
+            library_directory: root.clone(),
+            project_id: "project".into(),
+            paper_id: "paper".into(),
+            document_version_id: "version-1".into(),
+            expected_sha256: sha.clone(),
+            parser_version: "pdfjs-spacing-fixture".into(),
+            page_count: 1,
+            now_ms: 1,
+        })
+        .unwrap();
+        let run = SideraDocumentParseRunQuery {
+            parser_version: "pdfjs-spacing-fixture".into(),
+            ..run_query(&root, &sha, &started.run_id)
+        };
+        submit_document_parse_page(SideraDocumentParsePageInput {
+            run: run.clone(),
+            page_index: 0,
+            page_label: "1".into(),
+            width: 100.0,
+            height: 100.0,
+            text: "Alpha Beta".into(),
+            spans: [
+                ("Alpha", 0, 5, 0.1, 0.15, 0.04),
+                (" ", 5, 6, 0.25, 0.01, 0.0),
+                ("Beta", 6, 10, 0.26, 0.12, 0.04),
+            ]
+            .into_iter()
+            .map(
+                |(text, start, end, x, width, height)| SideraDocumentTextSpanInput {
+                    text: text.into(),
+                    start_offset_utf16: start,
+                    end_offset_utf16: end,
+                    x,
+                    y: 0.2,
+                    width,
+                    height,
+                },
+            )
+            .collect(),
+            now_ms: 2,
+        })
+        .unwrap();
+        finalize_document_parse(run, 3).unwrap();
+        let page = document_page_text(reader.clone(), 0).unwrap();
+        assert_eq!(page.text, "Alpha Beta");
+        assert_eq!(page.spans.len(), 3);
+        assert_eq!(page.spans[1].height, 0.0);
+        let canonical = evidence_anchor_from_page(&page, 0, 10).unwrap();
+        assert_eq!(canonical.rects.len(), 2);
+        let mut legacy = canonical.clone();
+        legacy.rects.insert(
+            1,
+            SideraDocumentEvidenceRect {
+                x: 0.25,
+                y: 0.2,
+                width: 0.01,
+                height: 0.0,
+            },
+        );
+        let repaired = validate_document_evidence_anchor(reader.clone(), &legacy).unwrap();
+        assert_eq!(repaired, canonical);
+        assert_eq!(repaired.id, legacy.id);
+        let result = search_document(SideraDocumentSearchInput {
+            reader,
+            query: "Alpha Beta".into(),
+            limit: 10,
+            offset: 0,
+        })
+        .unwrap();
+        assert_eq!(result.hits[0].anchor.as_ref().unwrap(), &canonical);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

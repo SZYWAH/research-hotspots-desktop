@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { assertAssistantReplacementBehavior } from "./sidera_assistant_replacement_fixture.mjs";
 
 const root = process.cwd();
 const rustRuntime = await readFile(path.join(root, "src-tauri", "src", "sidera_pi_runtime.rs"), "utf8");
@@ -15,6 +16,11 @@ const expectedTools = [
   "sidera_search_local_papers",
   "sidera_get_papers_by_ids",
   "sidera_finalize_evidence",
+];
+const expectedInstitutionTools = [
+  "sidera_search_institution_papers",
+  "sidera_get_institution_papers_by_ids",
+  "sidera_finalize_institution_evidence",
 ];
 const expectedDocumentTools = [
   "sidera_search_document_segments",
@@ -32,7 +38,7 @@ const expectedSystemTools = [
   "sidera_run_shell",
 ];
 
-for (const tool of [...expectedTools, ...expectedDocumentTools]) {
+for (const tool of [...expectedTools, ...expectedDocumentTools, ...expectedInstitutionTools]) {
   assert.ok(extensionSource.includes(`"${tool}"`), `extension must register ${tool}`);
   assert.ok(rustRuntime.includes(tool), `Rust runtime must whitelist ${tool}`);
 }
@@ -58,8 +64,9 @@ assert.ok(ragRuntime.includes("0.45 /"), "lexical RRF weight must remain 0.45");
 assert.ok(ragRuntime.includes("MAX_ABSTRACT_CHARS: usize = 4_000"));
 assert.ok(ragRuntime.includes("MAX_TOOL_RESULT_BYTES: usize = 128 * 1024"));
 assert.ok(frontendBridge.includes('type: "tool-stage"'), "frontend must standardize tool stages");
-assert.ok(appSource.includes("event.entityRefs"), "turn completion must attach verified references");
-assert.ok(rustRuntime.includes("turn.rag.has_reading_context() && !DOCUMENT_TOOL_NAMES.contains(&tool)"), "document turns must reject system and library tools");
+const completionBehavior = await assertAssistantReplacementBehavior({ app: appSource }, true);
+assert.ok(rustRuntime.includes("!turn.allowed_tools.contains(tool)"), "immutable per-turn capabilities remain enforced while the serial worker owns RAG state");
+assert.match(ragRuntime, /if self\.has_reading_context\(\).*DOCUMENT_TOOL_NAMES\.contains\(&tool\)/s, "document turns remain document-only");
 assert.ok(ragRuntime.includes("turn.has_reading_context() != DOCUMENT_TOOL_NAMES.contains(&tool)"), "document and paper tool scopes must never mix");
 
 process.env.SIDERA_PI_TOOL_NONCE = "audit-nonce";
@@ -67,6 +74,7 @@ const extension = await import(`${new URL(`file:///${extensionPath.replaceAll("\
 const registered = [];
 extension.default({ registerTool(tool) { registered.push(tool); } });
 assert.deepEqual(registered.map((tool) => tool.name), [
+  ...expectedInstitutionTools,
   ...expectedTools,
   ...expectedDocumentTools,
   ...expectedSystemTools,
@@ -87,4 +95,6 @@ console.log(JSON.stringify({
   semanticWeight: 0.55,
   lexicalWeight: 0.45,
   citations: "turn-scoped-read-evidence-only",
+  completionBehavior,
+  rustBehavior: "SEPARATE_PRODUCTION_BRIDGE_TESTS",
 }, null, 2));

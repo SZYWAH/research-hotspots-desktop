@@ -15,6 +15,7 @@ const [
   institutionTypes,
   desktopBridge,
   app,
+  recordNavigationAction,
   packageText,
   evidenceText,
   ...documents
@@ -28,6 +29,7 @@ const [
   read("src/lib/sideraInstitution.ts"),
   read("src/lib/desktop.ts"),
   read("src/App.tsx"),
+  read("src/components/InstitutionRecordNavigationAction.tsx"),
   read("package.json"),
   read("docs/evidence/sidera-p2a-r1-background-search-review-2026-08-05.json"),
   read("docs/PROJECT.md"),
@@ -175,7 +177,11 @@ check("runtime-declares-background-search", runtime.includes("正常流程不会
 check("login-is-only-default-visible-web-surface", runtime.includes("show_official_login_surface"));
 
 check("native-review-button", app.includes("加入导入审查"));
-check("native-raw-record-button", app.includes("核对原始记录"));
+// The shared action is rendered/executed by the record-navigation audit; here
+// retain the wiring guard rather than requiring the text to be duplicated in App.
+check("native-raw-record-button", app.includes("<InstitutionRecordNavigationAction locator={candidate.detailLocator}")
+  && recordNavigationAction.includes('label = "核对原始记录"')
+  && recordNavigationAction.includes("onClick={onOpen}"));
 check("search-review-bridge", desktopBridge.includes("createImportReviewBatchFromSearch"));
 check("review-validates-search-id", runtime.includes("SIDERA_IMPORT_REVIEW_SEARCH_GENERATION_STALE"));
 check("review-validates-connector-version", runtime.includes("SIDERA_IMPORT_REVIEW_CONNECTOR_VERSION_STALE"));

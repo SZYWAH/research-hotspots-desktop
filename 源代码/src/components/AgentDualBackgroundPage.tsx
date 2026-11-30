@@ -1,3 +1,7 @@
+import { onlineSourceNeedsDraftConfirmation } from "../lib/agentInstitution";
+import { useConversationDraft } from "./useConversationDraft";
+import { AgentReferenceFocusNotice, describeAgentReferenceFocus } from "./AgentReferenceFocusNotice";
+import type { PiConversationActivity } from "../lib/piConversationRuntime";
 import {
   Archive,
   ArrowLeft,
@@ -34,6 +38,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type CSSProperties,
+  type ReactNode,
 } from "react";
 
 import {
@@ -109,7 +114,14 @@ import {
   type AgentTheoryNavigationSnapshot,
 } from "./AgentTheoryBackgroundCanvas";
 import { SideraMarkdown } from "./SideraMarkdown";
+import { AgentResearchToolLauncher } from "./AgentResearchToolLauncher";
 import "./AgentDualBackgroundPage.css";
+import "./agentResearchWorkspace.css";
+import { agentResearchPromptContext, type AgentResearchContext, type AgentToolKind } from "../lib/agentResearchWorkspace";
+import { acceptAgentReadingDraft, isAgentReadingDraftCurrent, receiveAgentReadingDraft,
+  type AgentReadingDraftIntent, type AgentReadingOrigin } from "../lib/agentReadingActions";
+import { AgentReadingDraftConfirm } from "./AgentReadingDraftConfirm";
+import { useConversationViewportContinuity } from "./useConversationViewportContinuity";
 
 export type {
   SideraAnswerEntityReference,
@@ -138,11 +150,18 @@ export type AgentPromptSubmitEvent = {
   backgroundMode: AgentBackgroundMode;
   submittedAtMs: number;
   readingContext?: import("../lib/documentReaderContract").SideraReadingContextScope;
+  researchContext?: import("../lib/agentResearchWorkspace").PaperResearchContext;
+  institutionContext?: import("../lib/agentInstitution").InstitutionContext;
+  researchScopeLabel?: string;
+  researchWorkspaceKey?: string;
 };
 
 export type SideraShellPresentation = "agent" | "workbench" | "suspended";
 
 type AgentDualBackgroundPageProps = {
+  workspaceMemory?: import("../lib/agentWorkspaceMemory").AgentWorkspaceMemory;
+  researchWorkspaceKey?: string;
+  researchScopeRestoreIssue?: string;
   settings: AiSettings;
   activeProject: Project;
   hotspots?: Hotspot[];
@@ -153,6 +172,7 @@ type AgentDualBackgroundPageProps = {
   onPromptSubmit?: (event: AgentPromptSubmitEvent) => void;
   conversationTurns?: SideraConversationTurn[];
   conversationGenerating?: boolean;
+  conversationActivities?: Record<string, PiConversationActivity>;
   conversationError?: string;
   conversations?: SideraConversationSummary[];
   activeConversationId?: string;
@@ -171,11 +191,29 @@ type AgentDualBackgroundPageProps = {
   onOpenPaperDetail?: (paperId: string, title?: string) => void;
   onOpenHotspotDetail?: (hotspotId: string) => void;
   onOpenDocumentEvidence?: (reference: SideraAnswerEntityReference) => void;
+  onOpenInstitutionEvidence?: (reference: SideraAnswerEntityReference) => void;
   onInitialReady?: () => void;
   onInitialError?: (message: string) => void;
   forceStaticBackground?: boolean;
   shellPresentation?: SideraShellPresentation;
   windowGeometryTransitionActive?: boolean;
+  backgroundSuspended?: boolean;
+  toolWorkspaceOpen?: boolean;
+  toolWorkspaceExpanded?: boolean;
+  toolIntentNonce?: number;
+  retainToolPanel?: boolean;
+  toolPanel?: (showConversation: () => void, active: boolean) => ReactNode;
+  onOpenTool?: (tool: AgentToolKind) => void;
+  onCloseTools?: () => void;
+  onExitToolExpanded?: () => void;
+  researchContext?: AgentResearchContext | null;
+  onClearResearchContext?: () => void;
+  readingDraftIntent?: AgentReadingDraftIntent | null;
+  readingDraftOrigin?: AgentReadingOrigin;
+  onAcceptReadingDraft?: (intent: AgentReadingDraftIntent) => boolean;
+  onReadingDraftIntentHandled?: (nonce: number) => void;
+  institutionSourceRequestNonce?: number;
+  onChooseInstitutionSource?: () => void;
 };
 
 const MODE_STORAGE_KEY = "research-agent:background-mode:v2";
@@ -485,6 +523,7 @@ function compactText(value: string | undefined, maximumLength: number) {
 }
 
 function referenceLabel(reference: SideraAnswerEntityReference) {
+  if (reference.kind === "institution-abstract") return "在线摘要";
   if (reference.kind === "document-anchor") {
     return reference.pageIndex === undefined
       ? "文档"
@@ -501,6 +540,11 @@ function assistantStatusLabel(message: SideraAssistantMessage) {
   switch (message.toolStage) {
     case "reading-library-overview": return "正在读取本地文献库概况";
     case "searching-local-papers": return "正在检索本地文献";
+    case "searching-institution-papers": return "正在检索武大在线资源";
+    case "awaiting-institution-auth": return "等待机构登录，完成后继续本轮";
+    case "reading-institution-abstracts": return "正在读取机构摘要";
+    case "verifying-institution-evidence": return "正在核对摘要引用";
+    case "summarizing-existing-evidence": return "正在整理已取得证据";
     case "reading-evidence": return "正在读取证据";
     case "reading-files": return "正在读取文件";
     case "reading-web": return "正在读取网页";
@@ -512,6 +556,9 @@ function assistantStatusLabel(message: SideraAssistantMessage) {
 }
 
 export function AgentDualBackgroundPage({
+  workspaceMemory,
+  researchWorkspaceKey,
+  researchScopeRestoreIssue = "",
   settings,
   activeProject,
   hotspots = [],
@@ -522,6 +569,7 @@ export function AgentDualBackgroundPage({
   onPromptSubmit,
   conversationTurns = [],
   conversationGenerating = false,
+  conversationActivities = {},
   conversationError = "",
   conversations = [],
   activeConversationId,
@@ -545,7 +593,35 @@ export function AgentDualBackgroundPage({
   forceStaticBackground = false,
   shellPresentation = "agent",
   windowGeometryTransitionActive = false,
+  backgroundSuspended = false,
+  toolWorkspaceOpen = false,
+  toolWorkspaceExpanded = false,
+  toolIntentNonce = 0,
+  retainToolPanel = false,
+  toolPanel,
+  onOpenTool,
+  onCloseTools,
+  onExitToolExpanded,
+  researchContext,
+  onClearResearchContext,
+  readingDraftIntent,
+  readingDraftOrigin,
+  onAcceptReadingDraft,
+  onReadingDraftIntentHandled,
+  onOpenInstitutionEvidence,
+  institutionSourceRequestNonce = 0,
+  onChooseInstitutionSource,
 }: AgentDualBackgroundPageProps) {
+  const backgroundPresentation = backgroundSuspended ? "suspended" : shellPresentation;
+  const [toolView, setToolView] = useState<"conversation" | "tool">("tool");
+  const [toolMenuOpen, setToolMenuOpen] = useState(false);
+  const [narrowTools, setNarrowTools] = useState(() => window.innerWidth < 1280);
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 1279px)");
+    const update = () => setNarrowTools(query.matches);
+    update(); query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
   const developmentFixturesEnabled = useMemo(() => {
     if (!import.meta.env.DEV) return false;
     const review = new URLSearchParams(window.location.search).get("visual-review") ?? "";
@@ -637,7 +713,11 @@ export function AgentDualBackgroundPage({
     });
   const [resetTheoryNonce, setResetTheoryNonce] = useState(0);
   const [moreOpen, setMoreOpen] = useState(false);
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useConversationDraft(researchWorkspaceKey ?? projectKey, activeConversationId, workspaceMemory);
+  const [pendingReadingDraft, setPendingReadingDraft] = useState<AgentReadingDraftIntent | null>(null);
+  const [pendingInstitutionSource, setPendingInstitutionSource] = useState(false);
+  const consumedInstitutionRequest = useRef(0);
+  const consumedReadingNonceRef = useRef(0);
   const [devAssistantMessages, setDevAssistantMessages] =
     useState<SideraAssistantMessage[]>(() => (
       developmentFixturesEnabled ? storedSideraSession?.devMessages ?? [] : []
@@ -687,6 +767,14 @@ export function AgentDualBackgroundPage({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyTab, setHistoryTab] = useState<"active" | "archived">("active");
   const [historyQuery, setHistoryQuery] = useState("");
+  const historyCloseButtonRef = useRef<HTMLButtonElement | null>(null);
+  const historyOwnerKey = JSON.stringify([projectKey, activeConversationId ?? null]);
+  const historyInteractionRef = useRef({ ownerKey: historyOwnerKey, revision: 0, open: historyOpen });
+  if (historyInteractionRef.current.ownerKey !== historyOwnerKey) {
+    historyInteractionRef.current = { ownerKey: historyOwnerKey,
+      revision: historyInteractionRef.current.revision + 1, open: historyOpen };
+  }
+  historyInteractionRef.current.open = historyOpen;
   const filteredConversations = useMemo(() => {
     const query = historyQuery.trim().toLocaleLowerCase();
     return conversations.filter((conversation) => (
@@ -736,8 +824,6 @@ export function AgentDualBackgroundPage({
   const answerResolutionRevisionRef = useRef(new Map<string, number>());
   const historyRef = useRef<HTMLDivElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const historyNearBottomRef = useRef(true);
-  const previousTurnCountRef = useRef(visibleConversationTurns.length);
   const dialogMotionEpochRef = useRef(0);
   const dialogMotionPhaseRef = useRef<SideraDialogMotionPhase>("visible");
   const dialogMotionCleanupRef = useRef<() => void>(() => undefined);
@@ -770,7 +856,7 @@ export function AgentDualBackgroundPage({
     setDialogMotionPhase("visible");
     setHistoryOpen(false);
     setHistoryQuery("");
-    setDialogCollapsed(conversationTurns.length === 0);
+    setDialogCollapsed(toolWorkspaceOpen ? false : conversationTurns.length === 0);
   }, [activeConversationId]);
   const immersiveStyleRef = useRef<AgentImmersiveStyle>(initialImmersiveStyle);
   const flowCheckpointRefs = useRef<Record<
@@ -1000,18 +1086,15 @@ export function AgentDualBackgroundPage({
     windowGeometryTransitionActive,
   ]);
 
-  useEffect(() => {
-    const history = historyRef.current;
-    if (!history) return;
-    const turnAdded = visibleConversationTurns.length > previousTurnCountRef.current;
-    previousTurnCountRef.current = visibleConversationTurns.length;
-    if (!turnAdded && !historyNearBottomRef.current) return;
-    const frame = window.requestAnimationFrame(() => {
-      history.scrollTop = history.scrollHeight;
-      historyNearBottomRef.current = true;
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [visibleConversationTurns]);
+  const rememberConversationScroll = useConversationViewportContinuity({
+    historyRef, ownerKey: JSON.stringify([projectKey, activeConversationId]),
+    layoutKey: JSON.stringify([toolWorkspaceOpen, toolWorkspaceExpanded, narrowTools, toolView,
+      historyOpen, dialogCollapsed, dialogMotionPhase, exploreTheory, theoryReturnActive]),
+    visible: !conversationLoading && !dialogCollapsed && !exploreTheory && !theoryReturnActive
+      && dialogMotionPhase === "visible" && !windowGeometryTransitionActive && !passiveWindowResizeActive
+      && !historyOpen && !(toolWorkspaceOpen && (toolWorkspaceExpanded || narrowTools && toolView === "tool")),
+    turnCount: visibleConversationTurns.length, messages: visibleConversationTurns,
+  });
 
   useEffect(() => {
     immersivePayloadRef.current = immersivePayload;
@@ -1127,7 +1210,7 @@ export function AgentDualBackgroundPage({
   ): Promise<SideraAnswerResolution> => {
     const references = normalizeSideraReferences(message.entityRefs).filter(
       (reference): reference is typeof reference & { kind: "paper" | "hotspot" } => (
-        reference.kind !== "document-anchor"
+        reference.kind === "paper" || reference.kind === "hotspot"
       ),
     );
     if (!isSideraMessageFocusReady(message) || references.length === 0) {
@@ -1453,9 +1536,16 @@ export function AgentDualBackgroundPage({
 
   const requestHistoryOpen = useCallback((nextHistoryOpen: boolean) => {
     if (nextHistoryOpen === historyOpen) return Promise.resolve();
+    const origin = { ...historyInteractionRef.current };
     return runDialogGeometryTransition(() => {
       if (nextHistoryOpen && focusPresentation) releaseFocus();
       setHistoryOpen(nextHistoryOpen);
+    }).then(() => {
+      const current = historyInteractionRef.current;
+      if (current.ownerKey !== origin.ownerKey || current.revision !== origin.revision
+        || current.open !== nextHistoryOpen) return;
+      if (nextHistoryOpen) historyCloseButtonRef.current?.focus();
+      else composerTextareaRef.current?.focus();
     });
   }, [focusPresentation, historyOpen, releaseFocus, runDialogGeometryTransition]);
 
@@ -1762,7 +1852,7 @@ export function AgentDualBackgroundPage({
       paperFocusState: "idle",
       transitioning: false,
     });
-    if (shellPresentation !== "suspended") {
+    if (backgroundPresentation !== "suspended") {
       void mountBackground(
         shellPresentation === "workbench" ? "immersive" : preferredMode,
         false,
@@ -1790,15 +1880,30 @@ export function AgentDualBackgroundPage({
     theoryPoseStorageKey,
   ]);
 
-  const previousShellPresentationRef = useRef(shellPresentation);
+  const previousShellPresentationRef = useRef({
+    presentation: backgroundPresentation,
+    toolsSuspended: backgroundSuspended,
+  });
   useEffect(() => {
-    if (previousShellPresentationRef.current === shellPresentation) return;
-    previousShellPresentationRef.current = shellPresentation;
+    const previous = previousShellPresentationRef.current;
+    if (
+      previous.presentation === backgroundPresentation
+      && previous.toolsSuspended === backgroundSuspended
+    ) return;
+    // A native institution page and an Agent tool both suspend the background,
+    // but only the former owns the black cover. Track the owner as well as the
+    // effective presentation so suspended -> suspended can hand it off.
+    previousShellPresentationRef.current = {
+      presentation: backgroundPresentation,
+      toolsSuspended: backgroundSuspended,
+    };
     if (forceStaticBackground) return;
     setMoreOpen(false);
-    if (shellPresentation === "suspended") {
+    if (backgroundPresentation === "suspended") {
       switchTokenRef.current += 1;
-      setMaskVisible(true);
+      window.clearTimeout(revealTimerRef.current);
+      setSwitching(false);
+      setMaskVisible(!backgroundSuspended);
       setMountedMode(null);
       setMountedImmersiveStyle(null);
       return;
@@ -1830,12 +1935,15 @@ export function AgentDualBackgroundPage({
     mountedMode,
     preferredMode,
     shellPresentation,
+    backgroundPresentation,
+    backgroundSuspended,
   ]);
 
   const applyTheoryDialogExploreAmount = useCallback((amount: number) => {
     const page = pageRef.current;
     if (!page) return;
-    const bounded = Math.max(0, Math.min(1, amount));
+    // Camera return must not temporarily expand a dialog the user kept collapsed.
+    const bounded = dialogCollapsed ? 1 : Math.max(0, Math.min(1, amount));
     page.style.setProperty(
       "--agent-return-dialog-top",
       `calc(${50 + bounded * 50}% - ${bounded * 21}px)`,
@@ -1861,7 +1969,7 @@ export function AgentDualBackgroundPage({
       `${26 - bounded * 11}px`,
     );
     page.dataset.theoryReturnDialogExploreAmount = bounded.toFixed(6);
-  }, []);
+  }, [dialogCollapsed]);
 
   useEffect(() => {
     if (!pendingExploreAfterFocus || focusPresentation) return;
@@ -1923,10 +2031,10 @@ export function AgentDualBackgroundPage({
       page.dataset.theoryReturnCameraProgress =
         cameraProgress.toFixed(6);
       page.dataset.theoryReturnProgressError = Math.abs(
-        cameraProgress - dialogProgress,
+        (dialogCollapsed ? 0 : cameraProgress) - dialogProgress,
       ).toFixed(6);
     }
-  }, [applyTheoryDialogExploreAmount]);
+  }, [applyTheoryDialogExploreAmount, dialogCollapsed]);
 
   const dismissTheoryAvailability = useCallback(() => {
     setTheoryAvailability({ state: "idle", message: "" });
@@ -2076,13 +2184,16 @@ export function AgentDualBackgroundPage({
 
   const submitPrompt = () => {
     const text = draft.trim();
-    if (!text || conversationGenerating) return;
+    if (!text || conversationGenerating || conversationLoading || researchScopeRestoreIssue) return;
     void requestDialogCollapsed(false, true);
     if (focusPresentation) releaseFocus();
     const event: AgentPromptSubmitEvent = {
       text,
       backgroundMode: preferredMode,
       submittedAtMs: Date.now(),
+      ...agentResearchPromptContext(researchContext),
+      researchScopeLabel: researchContext?.label,
+      researchWorkspaceKey: researchContext?.workspaceKey,
     };
     setDraft("");
     onPromptSubmit?.(event);
@@ -2096,6 +2207,75 @@ export function AgentDualBackgroundPage({
     event.preventDefault();
     submitPrompt();
   };
+
+  useEffect(() => {
+    if (!toolWorkspaceOpen) return;
+    setToolView("tool"); setHistoryOpen(false); setExploreTheory(false);
+    if (focusPresentation) releaseFocus();
+    void requestDialogCollapsed(false, true);
+  }, [toolWorkspaceOpen, toolIntentNonce]);
+  useEffect(() => {
+    if (historyOpen && toolWorkspaceOpen && (toolWorkspaceExpanded || narrowTools && toolView === "tool")) {
+      setHistoryOpen(false);
+    }
+  }, [historyOpen, toolWorkspaceOpen, toolWorkspaceExpanded, narrowTools, toolView]);
+  const showToolConversation = () => {
+    setToolView("conversation"); setHistoryOpen(false); onExitToolExpanded?.();
+    void requestDialogCollapsed(false, true).then(() => composerTextareaRef.current?.focus());
+  };
+  useEffect(() => {
+    if (researchContext) showToolConversation();
+  }, [researchContext]);
+  const requestInstitutionSource = () => {
+    setPendingReadingDraft(null);
+    setPendingInstitutionSource(false);
+    if (onlineSourceNeedsDraftConfirmation(draft, researchContext?.kind)) setPendingInstitutionSource(true);
+    else { onChooseInstitutionSource?.(); composerTextareaRef.current?.focus(); }
+  };
+  useEffect(() => {
+    if (institutionSourceRequestNonce <= consumedInstitutionRequest.current) return;
+    consumedInstitutionRequest.current = institutionSourceRequestNonce;
+    requestInstitutionSource();
+  }, [institutionSourceRequestNonce]);
+  useEffect(() => { setPendingInstitutionSource(false); }, [activeConversationId, projectKey]);
+  const useReadingDraft = (intent: AgentReadingDraftIntent) => {
+    if (!readingDraftOrigin) return;
+    const update = acceptAgentReadingDraft(intent, readingDraftOrigin);
+    // Parent checks live workspace/conversation refs; React batches scope and draft atomically.
+    if (!update || !onAcceptReadingDraft?.(intent)) return;
+    setDraft(update.draft); setPendingReadingDraft(null); setPendingInstitutionSource(false); showToolConversation();
+  };
+  useEffect(() => {
+    if (!readingDraftIntent || !readingDraftOrigin) return;
+    const decision = receiveAgentReadingDraft(draft, readingDraftIntent, readingDraftOrigin, consumedReadingNonceRef.current);
+    if (decision === "ignore") { onReadingDraftIntentHandled?.(readingDraftIntent.nonce); return; }
+    consumedReadingNonceRef.current = readingDraftIntent.nonce;
+    setPendingInstitutionSource(false);
+    if (decision === "confirm") {
+      setPendingReadingDraft(structuredClone(readingDraftIntent)); showToolConversation();
+    } else useReadingDraft(readingDraftIntent);
+    onReadingDraftIntentHandled?.(readingDraftIntent.nonce);
+  }, [readingDraftIntent, readingDraftOrigin, draft]);
+  useEffect(() => {
+    if (pendingReadingDraft && (!readingDraftOrigin || !isAgentReadingDraftCurrent(pendingReadingDraft, readingDraftOrigin))) {
+      setPendingReadingDraft(null);
+    }
+  }, [readingDraftOrigin, pendingReadingDraft]);
+  useEffect(() => {
+    if (toolApproval) showToolConversation();
+  }, [toolApproval]);
+  useEffect(() => {
+    if (!toolWorkspaceOpen && !historyOpen) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      event.preventDefault();
+      if (historyOpen) { void requestHistoryOpen(false); return; }
+      if (toolWorkspaceExpanded) onExitToolExpanded?.();
+      else { onCloseTools?.(); composerTextareaRef.current?.focus(); }
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [toolWorkspaceOpen, toolWorkspaceExpanded, historyOpen, requestHistoryOpen, onCloseTools, onExitToolExpanded]);
 
   const activeHotspotDetail = useMemo<Hotspot | null>(() => {
     const entity = activeResolvedReference?.entity;
@@ -2244,6 +2424,9 @@ export function AgentDualBackgroundPage({
       data-immersive-style={immersiveStyle}
       data-mounted-immersive-style={mountedImmersiveStyle ?? "none"}
       data-shell-presentation={shellPresentation}
+      data-tool-workspace={toolWorkspaceOpen}
+      data-tool-expanded={toolWorkspaceExpanded}
+      data-tool-view={toolView}
       data-immersive-layout-version={agentImmersiveLayoutVersion(immersiveStyle)}
       data-renderer-count={mountedMode ? 1 : 0}
       data-immersive-flow-backend={immersiveMetrics?.backend ?? "pending"}
@@ -2290,10 +2473,10 @@ export function AgentDualBackgroundPage({
       } as CSSProperties}
     >
       <div className="agent-dual-page__background" aria-hidden="true">
-        {forceStaticBackground ? (
+        {forceStaticBackground || backgroundSuspended ? (
           <div className="agent-dual-page__static-background" />
         ) : null}
-        {mountedMode === "immersive" && immersivePayload ? (
+        {!backgroundSuspended && mountedMode === "immersive" && immersivePayload ? (
           <AgentImmersiveStarfieldCanvas
             payload={immersivePayload}
             style={mountedImmersiveStyle ?? immersiveStyle}
@@ -2334,7 +2517,7 @@ export function AgentDualBackgroundPage({
             }}
           />
         ) : null}
-        {mountedMode === "theory" && theoryPayload ? (
+        {!backgroundSuspended && mountedMode === "theory" && theoryPayload ? (
           <AgentTheoryBackgroundCanvas
             payload={theoryPayload}
             interactionMode={exploreTheory ? "explore" : "ambient"}
@@ -2390,7 +2573,7 @@ export function AgentDualBackgroundPage({
       </div>
 
       <div
-        className={`agent-dual-page__switch-mask ${maskVisible ? "is-visible" : ""}`}
+        className={`agent-dual-page__switch-mask ${maskVisible && !backgroundSuspended ? "is-visible" : ""}`}
         aria-hidden="true"
       />
 
@@ -2746,14 +2929,15 @@ export function AgentDualBackgroundPage({
               <strong>对话历史</strong>
               <small>{conversations.length} 个会话</small>
             </div>
-            <button
-              type="button"
-              title="新对话"
-              disabled={conversationLoading}
-              onClick={onNewConversation}
-            >
-              <Plus size={15} />
-            </button>
+            <span className="agent-conversation-drawer__header-actions">
+              <button type="button" title="新对话" disabled={conversationLoading} onClick={onNewConversation}>
+                <Plus size={15} />
+              </button>
+              <button ref={historyCloseButtonRef} type="button" title="关闭对话历史" aria-label="关闭对话历史"
+                onClick={() => void requestHistoryOpen(false)}>
+                <X size={15} />
+              </button>
+            </span>
           </header>
           <label className="agent-conversation-drawer__search">
             <Search size={14} />
@@ -2800,9 +2984,17 @@ export function AgentDualBackgroundPage({
                 <button
                   type="button"
                   className="agent-conversation-item__open"
-                  onClick={() => onSelectConversation?.(conversation.id)}
+                  disabled={conversationLoading}
+                  onClick={() => {
+                    if (conversation.id === activeConversationId) void requestHistoryOpen(false);
+                    else onSelectConversation?.(conversation.id);
+                  }}
                 >
                   <strong>{conversation.title}</strong>
+                  {conversationActivities[conversation.id] && <span role="status">{
+                    ({ generating: "生成中", "awaiting-approval": "等待你的批准", "awaiting-auth": "等待登录", complete: "已完成",
+                      cancelled: "已停止", failed: "失败" } as const)[conversationActivities[conversation.id]]
+                  }</span>}
                   <span>
                     {conversation.turnCount} 轮 · {new Date(conversation.updatedAtMs).toLocaleString("zh-CN", {
                       month: "numeric",
@@ -2870,7 +3062,8 @@ export function AgentDualBackgroundPage({
         ].filter(Boolean).join(" ")}
         aria-label="Sidera 科研 Agent 输入区"
         aria-busy={dialogTextSuppressed}
-        inert={dialogTextSuppressed ? true : undefined}
+        aria-hidden={toolWorkspaceOpen && historyOpen ? true : undefined}
+        inert={dialogTextSuppressed || toolWorkspaceOpen && (historyOpen || toolWorkspaceExpanded || narrowTools && toolView === "tool") ? true : undefined}
       >
         {!dialogExploreVisible ? (
           <div
@@ -2905,25 +3098,23 @@ export function AgentDualBackgroundPage({
                 >
                   <Plus size={14} />
                 </button>
-                <button
+                {!toolWorkspaceOpen && <button
                   type="button"
                   className="agent-dual-dialog__collapse"
                   title="收起对话"
                   onClick={() => void requestDialogCollapsed(true)}
                 >
                   <Minimize2 size={14} />
-                </button>
+                </button>}
               </div>
             </header>
             <div
               ref={historyRef}
               className="agent-dual-dialog__history"
+              data-empty={visibleConversationTurns.length === 0}
               aria-live="polite"
               onScroll={(event) => {
-                const element = event.currentTarget;
-                historyNearBottomRef.current = (
-                  element.scrollHeight - element.scrollTop - element.clientHeight
-                ) <= 48;
+                rememberConversationScroll(event.currentTarget);
               }}
             >
               {!visibleConversationTurns.length ? (
@@ -2934,6 +3125,7 @@ export function AgentDualBackgroundPage({
               {visibleConversationTurns.map((turn) => {
                 const message = turn.assistant;
                 const resolution = answerResolutions[message.id];
+                const referenceFocus = describeAgentReferenceFocus(message, resolution, Boolean(onOpenTool && onOpenPaperDetail));
                 const references = normalizeSideraReferences(message.entityRefs);
                 const isActive = focusSession?.messageId === message.id;
                 const activeCount = isActive ? focusSession.candidates.length : 0;
@@ -2942,6 +3134,7 @@ export function AgentDualBackgroundPage({
                     <div className="sidera-user-record">
                       <span>你</span>
                       <p>{turn.userText}</p>
+                      {turn.researchScopeLabel && <small className="agent-research-scope-record">{turn.researchScopeLabel}</small>}
                     </div>
                     <article
                       className={[
@@ -2959,9 +3152,7 @@ export function AgentDualBackgroundPage({
                     <header>
                       <span>Sidera</span>
                       <small>
-                        {message.status === "complete" && resolution?.status === "resolving"
-                          ? "正在核验引用"
-                          : assistantStatusLabel(message)}
+                        {referenceFocus.progressLabel ?? assistantStatusLabel(message)}
                       </small>
                     </header>
                     <div className="sidera-answer__markdown">
@@ -2974,6 +3165,7 @@ export function AgentDualBackgroundPage({
                             && Boolean(reference.anchor)
                             && Boolean(reference.paperId)
                             && Boolean(reference.documentVersionId);
+                          const institutionEvidence = reference.kind === "institution-abstract" && Boolean(reference.institutionEvidence);
                           const missing = resolution?.missing.some((candidate) => (
                             candidate.entityId === reference.entityId
                             && candidate.kind === reference.kind
@@ -2989,15 +3181,18 @@ export function AgentDualBackgroundPage({
                               title={missing ? "本地库未找到" : reference.relationSummary}
                               disabled={
                                 message.status !== "complete"
-                                || (documentEvidence
+                                || (institutionEvidence ? !onOpenInstitutionEvidence : documentEvidence
                                   ? !onOpenDocumentEvidence
-                                  : resolution?.status !== "ready" || !resolved)
+                                  : !onOpenTool && (resolution?.status !== "ready" || !resolved))
                               }
                               onClick={() => {
+                                if (institutionEvidence) { onOpenInstitutionEvidence?.(reference); return; }
                                 if (documentEvidence) {
                                   onOpenDocumentEvidence?.(reference);
                                   return;
                                 }
+                                if (onOpenTool && reference.kind === "paper") { onOpenPaperDetail?.(reference.entityId); return; }
+                                if (onOpenTool && reference.kind === "hotspot") { onOpenHotspotDetail?.(reference.entityId); return; }
                                 void activateMessageFocus(message, reference.entityId);
                               }}
                             >
@@ -3011,7 +3206,7 @@ export function AgentDualBackgroundPage({
                       </div>
                     ) : null}
                     {message.status === "complete"
-                    && references.some((reference) => reference.kind !== "document-anchor") ? (
+                    && !toolWorkspaceOpen && references.some((reference) => reference.kind === "paper" || reference.kind === "hotspot") ? (
                       <div className="sidera-answer__focus-controls">
                         {isActive && activeCount === 1 ? (
                           <button
@@ -3063,11 +3258,7 @@ export function AgentDualBackgroundPage({
                         )}
                       </div>
                     ) : null}
-                    {resolution?.status === "failed" ? (
-                      <small className="sidera-answer__error">
-                        引用解析失败：{resolution.error}
-                      </small>
-                    ) : null}
+                    <AgentReferenceFocusNotice notice={referenceFocus.notice} />
                     {message.status === "complete"
                     && message.citationStatus === "unverified" ? (
                       <small className="sidera-answer__error">
@@ -3078,6 +3269,19 @@ export function AgentDualBackgroundPage({
                       <small className="sidera-answer__error">
                         本轮证据未通过完成核验，未生成可点击引用或聚焦入口。
                       </small>
+                    ) : null}
+                    {["failed", "cancelled", "interrupted"].includes(message.status) ? (
+                      <div className="sidera-answer__focus-controls">
+                        <button type="button" disabled={conversationGenerating}
+                          title="仅填回问题，请确认当前研究范围后手动发送"
+                          onClick={() => {
+                            setDraft(turn.userText);
+                            requestAnimationFrame(() => {
+                              const input = composerTextareaRef.current;
+                              if (input) { resizeComposerTextarea(input); input.focus(); }
+                            });
+                          }}>重新填入问题</button>
+                      </div>
                     ) : null}
                     </article>
                   </section>
@@ -3125,29 +3329,51 @@ export function AgentDualBackgroundPage({
             </section>
           </div>
         ) : null}
+        {pendingReadingDraft && <AgentReadingDraftConfirm intent={pendingReadingDraft}
+          onKeep={() => { setPendingReadingDraft(null); composerTextareaRef.current?.focus(); }}
+          onUse={() => useReadingDraft(pendingReadingDraft)} />}
+        {pendingInstitutionSource && <section className="agent-reading-draft-confirm" role="group" aria-label="在线范围切换确认">
+          <p>已有问题绑定了其他研究范围。文字会保留，请确认下一轮使用的范围。</p>
+          <div><button onClick={() => { setPendingInstitutionSource(false); composerTextareaRef.current?.focus(); }}>保留现有问题与范围</button>
+            <button onClick={() => { setPendingInstitutionSource(false); onChooseInstitutionSource?.(); composerTextareaRef.current?.focus(); }}>保留文字，使用武大在线范围</button></div>
+        </section>}
+        {researchScopeRestoreIssue && <div role="alert">
+          <span>{researchScopeRestoreIssue}</span>
+          <button onClick={onClearResearchContext}>明确移除范围，保留草稿</button>
+        </div>}
+        {researchContext && <div className="agent-research-scope" aria-label="当前研究范围">
+          <span title={researchContext.label}>{researchContext.label}</span>
+          <button title="移除研究范围" aria-label="移除研究范围" onClick={onClearResearchContext}><X size={13} /></button>
+        </div>}
         <div className="agent-dual-dialog__composer">
           <div className="agent-dual-dialog__composer-track">
-            {dialogCollapsed && !dialogExploreVisible ? (
-              <>
-                <button
-                  type="button"
-                  className="agent-dual-dialog__history-toggle"
-                  title={historyOpen ? "关闭历史" : "打开历史"}
-                  aria-expanded={historyOpen}
-                  onClick={() => void requestHistoryOpen(!historyOpen)}
-                >
-                  <History size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="agent-dual-dialog__restore"
-                  title="展开对话"
-                  onClick={() => void requestDialogCollapsed(false)}
-                >
-                  <Eye size={14} />
-                </button>
-              </>
-            ) : null}
+            <div className="agent-dual-dialog__composer-actions">
+              {onOpenTool && <AgentResearchToolLauncher open={toolMenuOpen} workspaceOpen={toolWorkspaceOpen}
+                onOpenChange={setToolMenuOpen}
+                onSelect={(tool) => { setToolView("tool"); onOpenTool(tool); if (tool === "institution") requestInstitutionSource(); }}
+                onCloseWorkspace={() => { showToolConversation(); onCloseTools?.(); }} />}
+              {dialogCollapsed && !dialogExploreVisible ? (
+                <>
+                  <button
+                    type="button"
+                    className="agent-dual-dialog__history-toggle"
+                    title={historyOpen ? "关闭历史" : "打开历史"}
+                    aria-expanded={historyOpen}
+                    onClick={() => void requestHistoryOpen(!historyOpen)}
+                  >
+                    <History size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="agent-dual-dialog__restore"
+                    title="展开对话"
+                    onClick={() => void requestDialogCollapsed(false)}
+                  >
+                    <Eye size={14} />
+                  </button>
+                </>
+              ) : null}
+            </div>
             <textarea
               ref={composerTextareaRef}
               value={draft}
@@ -3163,7 +3389,7 @@ export function AgentDualBackgroundPage({
             <button
               type="button"
               title={conversationGenerating ? "停止生成" : "提交"}
-              disabled={!conversationGenerating && !draft.trim()}
+              disabled={!conversationGenerating && (!draft.trim() || conversationLoading || Boolean(researchScopeRestoreIssue))}
               onClick={conversationGenerating ? onStopGeneration : submitPrompt}
             >
               {conversationGenerating ? <Square size={14} /> : <Send size={15} />}
@@ -3192,6 +3418,19 @@ export function AgentDualBackgroundPage({
           </div>
         ) : null}
       </main>
+      {toolWorkspaceOpen && <div className="agent-research-tabs" aria-label="对话与工具">
+        <button aria-pressed={toolView === "conversation"} onClick={showToolConversation}>对话{conversationGenerating ? " · 生成中" : ""}</button>
+        <button aria-pressed={toolView === "tool"} onClick={() => { setHistoryOpen(false); setToolView("tool"); }}>工具</button>
+      </div>}
+      {(toolWorkspaceOpen && (!narrowTools || toolView === "tool") || retainToolPanel) &&
+        <section className="agent-research-workspace" aria-label="研究工具"
+          hidden={!toolWorkspaceOpen || narrowTools && toolView !== "tool"}
+          aria-hidden={!toolWorkspaceOpen || narrowTools && toolView !== "tool"}
+          inert={!toolWorkspaceOpen || narrowTools && toolView !== "tool"}>
+          {mountedMode && toolWorkspaceOpen ? <p role="status">正在切换研究工具…</p> : null}
+          {(!mountedMode || retainToolPanel) && toolPanel?.(showToolConversation,
+            toolWorkspaceOpen && (!narrowTools || toolView === "tool") && !mountedMode)}
+        </section>}
 
       {focusSession && activeResolvedReference ? (
         <aside
